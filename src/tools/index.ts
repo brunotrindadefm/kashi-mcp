@@ -1,0 +1,48 @@
+import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { KashiRepository } from '../data/repository.js';
+import {
+  registerCreateTransactionTool,
+  type WriteToolOptions,
+} from './createTransaction.js';
+import { registerGetRecurringExpensesTool } from './getRecurringExpenses.js';
+import { registerGetSpendingSummaryTool } from './getSpendingSummary.js';
+import { registerListCategoriesTool } from './listCategories.js';
+import { registerListTransactionsTool } from './listTransactions.js';
+import { registerUpdateTransactionsTool } from './updateTransactions.js';
+
+export type RegisterKashiToolsOptions = WriteToolOptions;
+
+export function registerKashiTools(
+  server: McpServer,
+  repo: KashiRepository,
+  options: RegisterKashiToolsOptions
+): void {
+  registerGetSpendingSummaryTool(server, repo);
+  registerListTransactionsTool(server, repo);
+  registerGetRecurringExpensesTool(server, repo);
+  registerListCategoriesTool(server, repo);
+  registerCreateTransactionTool(server, repo, options);
+  registerUpdateTransactionsTool(server, repo, options);
+
+  server.registerResource(
+    'categories',
+    'kashi://categories',
+    {
+      title: 'Categorias do Kashi',
+      description: 'Lista de categorias e orçamentos mensais do usuário',
+      mimeType: 'application/json',
+    },
+    async (uri) => {
+      const categories = await repo.listCategories();
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: 'application/json',
+            text: JSON.stringify(categories, null, 2),
+          },
+        ],
+      };
+    }
+  );
+}
