@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { loadConfig, type McpMode } from './config.js';
-import { createHttpServer } from './transports/http.js';
+import { startHttpServer } from './transports/http.js';
 import { runStdioServer } from './transports/stdio.js';
 
 interface CliFlags {
@@ -60,12 +60,7 @@ async function main(): Promise<void> {
   const config = loadConfig(process.env, overrides);
 
   if (flags.http) {
-    const server = createHttpServer(config);
-    server.listen(config.port, () => {
-      console.error(
-        `[kashi-mcp] Streamable HTTP server listening on http://localhost:${config.port}/mcp (mode=${config.mode}, readOnly=${config.readOnly})`
-      );
-    });
+    startHttpServer(config);
     return;
   }
 

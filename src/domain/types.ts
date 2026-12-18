@@ -48,7 +48,6 @@ export interface UserProfile {
   name: string;
   email: string;
   autoClassify: boolean;
-  privacyMode?: boolean;
 }
 
 export interface ClassificationMatch {
@@ -178,30 +177,6 @@ export interface RecurringExpensesReport {
   items: RecurringExpenseItem[];
 }
 
-export interface CreateTransactionInput {
-  description: string;
-  amount: number;
-  type: TransactionType;
-  category?: string;
-  date?: string;
-  sourceApp?: string;
-  note?: string;
-  isRecurring?: boolean;
-  isRefund?: boolean;
-  idempotencyKey?: string;
-}
-
-export interface UpdateTransactionPatch {
-  category?: string;
-  description?: string;
-  amount?: number;
-  type?: TransactionType;
-  note?: string;
-  isRecurring?: boolean;
-  isIgnored?: boolean;
-  confirmCategory?: boolean;
-}
-
 export interface TransactionFieldChange {
   field: string;
   before: unknown;
@@ -219,9 +194,4 @@ export interface TransactionDiff {
     categoryId: string;
     categoryName: string;
   };
-}
-
-export interface PendingConfirmationPayload {
-  token: string;
-  expiresAt: string;
 }

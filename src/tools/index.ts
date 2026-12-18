@@ -1,11 +1,9 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { KashiRepository } from '../data/repository.js';
-import {
-  registerCreateTransactionTool,
-  type WriteToolOptions,
-} from './createTransaction.js';
+import { registerCreateTransactionTool } from './createTransaction.js';
 import { registerGetRecurringExpensesTool } from './getRecurringExpenses.js';
 import { registerGetSpendingSummaryTool } from './getSpendingSummary.js';
+import type { WriteToolOptions } from './helpers.js';
 import { registerListCategoriesTool } from './listCategories.js';
 import { registerListTransactionsTool } from './listTransactions.js';
 import { registerUpdateTransactionsTool } from './updateTransactions.js';
