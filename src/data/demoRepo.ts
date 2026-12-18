@@ -1,6 +1,11 @@
 import { sortTransactionsDesc } from '../domain/accounting.js';
 import { normalizeText } from '../domain/classifier.js';
-import { getTodayInSaoPaulo, shiftYearMonth } from '../domain/date.js';
+import {
+  getDaysInMonth,
+  getTodayInSaoPaulo,
+  shiftYearMonth,
+} from '../domain/date.js';
+import { DEFAULT_CATEGORIES } from '../domain/defaultCategories.js';
 import type {
   Category,
   ClassificationRule,
@@ -10,104 +15,22 @@ import type {
 } from '../domain/types.js';
 import type { KashiRepository } from './repository.js';
 
-export const DEFAULT_CATEGORIES: Category[] = [
-  {
-    id: 'cat-food',
-    name: 'Comida',
-    type: 'expense',
-    color: '#ff7a59',
-    icon: 'Utensils',
-    isDefault: true,
-    monthlyBudget: 1200,
-  },
-  {
-    id: 'cat-market',
-    name: 'Mercado',
-    type: 'expense',
-    color: '#34d399',
-    icon: 'ShoppingCart',
-    isDefault: true,
-    monthlyBudget: 1500,
-  },
-  {
-    id: 'cat-transport',
-    name: 'Transporte',
-    type: 'expense',
-    color: '#38bdf8',
-    icon: 'Car',
-    isDefault: true,
-    monthlyBudget: 600,
-  },
-  {
-    id: 'cat-housing',
-    name: 'Moradia',
-    type: 'expense',
-    color: '#7c6cf6',
-    icon: 'Home',
-    isDefault: true,
-  },
-  {
-    id: 'cat-subscriptions',
-    name: 'Assinaturas',
-    type: 'expense',
-    color: '#f472b6',
-    icon: 'CreditCard',
-    isDefault: true,
-    monthlyBudget: 350,
-  },
-  {
-    id: 'cat-health',
-    name: 'Saúde',
-    type: 'expense',
-    color: '#fb7185',
-    icon: 'HeartPulse',
-    isDefault: true,
-  },
-  {
-    id: 'cat-leisure',
-    name: 'Lazer',
-    type: 'expense',
-    color: '#f5b742',
-    icon: 'Ticket',
-    isDefault: true,
-    monthlyBudget: 500,
-  },
-  {
-    id: 'cat-shopping',
-    name: 'Compras',
-    type: 'expense',
-    color: '#6366f1',
-    icon: 'ShoppingBag',
-    isDefault: true,
-    monthlyBudget: 800,
-  },
-  {
-    id: 'cat-income',
-    name: 'Entradas',
-    type: 'income',
-    color: '#22c58b',
-    icon: 'ArrowDownLeft',
-    isDefault: true,
-  },
-  {
-    id: 'cat-other',
-    name: 'Outros',
-    type: 'both',
-    color: '#94a3b8',
-    icon: 'LayoutGrid',
-    isDefault: true,
-  },
-];
+const DEMO_CATEGORY_BUDGETS: Record<string, number> = {
+  'cat-food': 1200,
+  'cat-market': 1500,
+  'cat-transport': 600,
+  'cat-subscriptions': 350,
+  'cat-leisure': 500,
+  'cat-shopping': 800,
+};
+
+export const DEMO_CATEGORIES: Category[] = DEFAULT_CATEGORIES.map((cat) => {
+  const monthlyBudget = DEMO_CATEGORY_BUDGETS[cat.id];
+  return monthlyBudget !== undefined ? { ...cat, monthlyBudget } : { ...cat };
+});
 
 function clone<T>(value: T): T {
   return structuredClone(value);
-}
-
-function daysInMonth(ym: string): number {
-  const [y, m] = ym.split('-').map(Number);
-  const dt = new Date(0);
-  dt.setUTCFullYear(y, m, 0);
-  return dt.getUTCDate();
 }
 
 function resolveDateInMonth(
@@ -117,10 +40,11 @@ function resolveDateInMonth(
   preferredDay: number
 ): string {
   const targetYm = shiftYearMonth(currentYm, monthOffset);
+  const daysInTargetMonth = getDaysInMonth(targetYm);
   const maxDay =
     monthOffset === 0
-      ? Math.min(daysInMonth(targetYm), Math.max(1, currentDay))
-      : daysInMonth(targetYm);
+      ? Math.min(daysInTargetMonth, Math.max(1, currentDay))
+      : daysInTargetMonth;
   const day = Math.max(1, Math.min(preferredDay, maxDay));
   return `${targetYm}-${String(day).padStart(2, '0')}`;
 }
@@ -613,9 +537,8 @@ export class DemoRepository implements KashiRepository {
       name: 'Demo Kashi',
       email: demoUserEmail,
       autoClassify: true,
-      privacyMode: false,
     };
-    this.categories = clone(DEFAULT_CATEGORIES);
+    this.categories = clone(DEMO_CATEGORIES);
     this.transactions = buildSeedTransactions(todayIso);
     this.rules = [
       {
@@ -684,13 +607,6 @@ export class DemoRepository implements KashiRepository {
     );
   }
 
-  async findTransactionByExternalId(
-    externalId: string
-  ): Promise<Transaction | null> {
-    const found = this.transactions.find((tx) => tx.externalId === externalId);
-    return found ? clone(found) : null;
-  }
-
   async createTransaction(
     tx: Transaction
   ): Promise<{ transaction: Transaction; deduplicated: boolean }> {
@@ -717,9 +633,14 @@ export class DemoRepository implements KashiRepository {
       throw new Error(`Transaction not found: ${id}`);
     }
 
+    const normalizedPatch: Partial<Transaction> = { ...patch };
+    if (patch.note !== undefined) {
+      normalizedPatch.note = patch.note.trim() || undefined;
+    }
+
     const updated = clone({
       ...this.transactions[idx],
-      ...patch,
+      ...normalizedPatch,
       id: this.transactions[idx].id,
     });
     this.transactions[idx] = updated;

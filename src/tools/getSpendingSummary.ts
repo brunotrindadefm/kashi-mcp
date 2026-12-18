@@ -9,22 +9,14 @@ import {
   getPreviousPeriodRange,
   isValidIsoDate,
 } from '../domain/date.js';
+import {
+  errorResult,
+  formatBrl,
+  jsonToolResult,
+  TRUNCATION_WARNING,
+} from './helpers.js';
 
-const MONTH_PATTERN = /^\d{4}-(0[1-9]|1[0-2])$/;
-
-function formatBrl(value: number): string {
-  return value.toLocaleString('pt-BR', {
-    style: 'currency',
-    currency: 'BRL',
-  });
-}
-
-function errorResult(message: string) {
-  return {
-    isError: true as const,
-    content: [{ type: 'text' as const, text: message }],
-  };
-}
+const MONTH_PATTERN = /^(?!0000)\d{4}-(0[1-9]|1[0-2])$/;
 
 export function registerGetSpendingSummaryTool(
   server: McpServer,
@@ -109,16 +101,15 @@ export function registerGetSpendingSummaryTool(
         repo.listTransactions({
           startDate: period.startDate,
           endDate: period.endDate,
-          sourceApp: args.sourceApp,
           includeIgnored: true,
         }),
         repo.listTransactions({
           startDate: prevPeriod.startDate,
           endDate: prevPeriod.endDate,
-          sourceApp: args.sourceApp,
           includeIgnored: true,
         }),
       ]);
+      const truncated = repo.wasLastListTruncated?.() === true;
 
       const sourceFilter = args.sourceApp
         ? normalizeText(args.sourceApp)
@@ -141,16 +132,14 @@ export function registerGetSpendingSummaryTool(
         args.sourceApp ? ` [${args.sourceApp}]` : ''
       }: Gastos ${formatBrl(summary.totals.totalSpent)} | Receitas ${formatBrl(
         summary.totals.totalIncome
-      )} | Saldo ${formatBrl(summary.totals.balance)}.`;
+      )} | Saldo ${formatBrl(summary.totals.balance)}.${
+        truncated ? ` Aviso: ${TRUNCATION_WARNING}` : ''
+      }`;
 
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `${summaryLine}\n\n${JSON.stringify(summary)}`,
-          },
-        ],
-      };
+      return jsonToolResult(
+        summaryLine,
+        truncated ? { ...summary, warning: TRUNCATION_WARNING } : summary
+      );
     }
   );
 }

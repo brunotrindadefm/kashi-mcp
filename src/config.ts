@@ -30,21 +30,36 @@ const rawEnvSchema = z.object({
   KASHI_MCP_CORS_ORIGINS: z.string().optional(),
   PORT: z.string().optional(),
   KASHI_DEMO_USER_EMAIL: z.string().optional(),
+  VERCEL: z.string().optional(),
 });
 
 let ephemeralConfirmationSecret: string | null = null;
 let warnedEphemeralSecret = false;
 
-function resolveConfirmationSecret(configured: string | undefined, mode: McpMode): string {
+function resolveConfirmationSecret(
+  configured: string | undefined,
+  mode: McpMode,
+  readOnly: boolean,
+  isVercel: boolean
+): string {
   const trimmed = configured?.trim();
+  if (trimmed && trimmed.length < 16) {
+    throw new Error(
+      'KASHI_MCP_CONFIRMATION_SECRET must be at least 16 characters long.'
+    );
+  }
   if (trimmed && trimmed.length >= 16) {
     return trimmed;
+  }
+
+  if (readOnly) {
+    return '';
   }
 
   // In production Vercel/serverless environments, an unset secret breaks stateless
   // confirmation tokens across function invocations unless derived deterministically
   // or configured via KASHI_MCP_CONFIRMATION_SECRET.
-  if (process.env.VERCEL && mode === 'supabase') {
+  if (isVercel && mode === 'supabase') {
     throw new Error(
       'KASHI_MCP_CONFIRMATION_SECRET (min 16 chars) is required in Vercel supabase mode.'
     );
@@ -111,6 +126,10 @@ export function loadConfig(
   const readOnly =
     overrides.readOnly ??
     (parsed.KASHI_MCP_READ_ONLY?.trim().toLowerCase() === 'true');
+  const vercelFlag = parsed.VERCEL?.trim().toLowerCase();
+  const isVercel = Boolean(
+    vercelFlag && vercelFlag !== '0' && vercelFlag !== 'false'
+  );
 
   return {
     mode,
@@ -119,7 +138,9 @@ export function loadConfig(
     publicBaseUrl: resolvePublicBaseUrl(parsed, port),
     confirmationSecret: resolveConfirmationSecret(
       parsed.KASHI_MCP_CONFIRMATION_SECRET,
-      mode
+      mode,
+      readOnly,
+      isVercel
     ),
     readOnly,
     port,

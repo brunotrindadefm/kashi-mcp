@@ -12,8 +12,8 @@ export interface KashiRepository {
   listCategories(): Promise<Category[]>;
   listRules(): Promise<ClassificationRule[]>;
   listTransactions(filters?: TransactionFilters): Promise<Transaction[]>;
+  wasLastListTruncated?(): boolean;
   getTransactionsByIds(ids: string[]): Promise<Transaction[]>;
-  findTransactionByExternalId(externalId: string): Promise<Transaction | null>;
   createTransaction(
     tx: Transaction
   ): Promise<{ transaction: Transaction; deduplicated: boolean }>;

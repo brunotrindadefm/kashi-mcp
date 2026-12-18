@@ -14,19 +14,13 @@ import {
   createConfirmationToken,
   verifyConfirmationToken,
 } from '../security/confirmation.js';
-import { findCategoryByIdOrName } from './listCategories.js';
-
-export interface WriteToolOptions {
-  readOnly?: boolean;
-  confirmationSecret: string;
-}
-
-function errorResult(message: string) {
-  return {
-    isError: true as const,
-    content: [{ type: 'text' as const, text: message }],
-  };
-}
+import {
+  errorResult,
+  findCategoryByIdOrName,
+  formatMissingCategoryError,
+  jsonToolResult,
+  type WriteToolOptions,
+} from './helpers.js';
 
 function pickFallbackCategory(
   type: TransactionType,
@@ -145,6 +139,14 @@ export function registerCreateTransactionTool(
           'Servidor em modo somente leitura (read-only). Criação de transações está desabilitada.'
         );
       }
+      if (
+        !options.confirmationSecret ||
+        options.confirmationSecret.trim().length < 16
+      ) {
+        return errorResult(
+          'Servidor sem segredo de confirmação válido configurado.'
+        );
+      }
 
       const txDate = args.date ?? getTodayInSaoPaulo();
       if (!isValidIsoDate(txDate)) {
@@ -168,33 +170,36 @@ export function registerCreateTransactionTool(
       const note = args.note?.trim() || undefined;
       const isRecurring = Boolean(args.isRecurring);
 
-      const [profile, categories, rules] = await Promise.all([
-        repo.getProfile(),
-        repo.listCategories(),
-        repo.listRules(),
-      ]);
-
+      let categories: Category[];
       let resolvedCategory: Category | undefined;
       if (args.category !== undefined) {
+        categories = await repo.listCategories();
         resolvedCategory = findCategoryByIdOrName(args.category, categories);
         if (!resolvedCategory) {
-          const validNames = categories.map((c) => `${c.name} (${c.id})`).join(', ');
           return errorResult(
-            `Categoria "${args.category}" não encontrada. Categorias disponíveis: ${validNames}`
+            formatMissingCategoryError(args.category, categories)
           );
         }
-      } else if (profile.autoClassify) {
-        const match = classifyTransaction(
-          description,
-          effectiveType,
-          categories,
-          rules
-        );
-        resolvedCategory =
-          categories.find((c) => c.id === match.categoryId) ??
-          pickFallbackCategory(effectiveType, categories);
       } else {
-        resolvedCategory = pickFallbackCategory(effectiveType, categories);
+        const [profile, loadedCategories, rules] = await Promise.all([
+          repo.getProfile(),
+          repo.listCategories(),
+          repo.listRules(),
+        ]);
+        categories = loadedCategories;
+        if (profile.autoClassify) {
+          const match = classifyTransaction(
+            description,
+            effectiveType,
+            categories,
+            rules
+          );
+          resolvedCategory =
+            categories.find((c) => c.id === match.categoryId) ??
+            pickFallbackCategory(effectiveType, categories);
+        } else {
+          resolvedCategory = pickFallbackCategory(effectiveType, categories);
+        }
       }
 
       if (!resolvedCategory) {
@@ -212,6 +217,7 @@ export function registerCreateTransactionTool(
             categoryId: resolvedCategory.id,
             date: txDate,
             sourceApp,
+            note: note ?? '',
             isRefund,
           });
       const externalId = `mcp-${crypto
@@ -257,18 +263,12 @@ export function registerCreateTransactionTool(
             'Peça aprovação explícita ao usuário mostrando o resumo e só depois chame create_transaction novamente com confirm=true, os mesmos dados e confirmationToken.',
         };
 
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Aprovação necessária para criar transação: ${description} (${amount.toFixed(
-                2
-              )} BRL, ${resolvedCategory.name}, ${txDate}).\n\n${JSON.stringify(
-                response
-              )}`,
-            },
-          ],
-        };
+        return jsonToolResult(
+          `Aprovação necessária para criar transação: ${description} (${amount.toFixed(
+            2
+          )} BRL, ${resolvedCategory.name}, ${txDate}).`,
+          response
+        );
       }
 
       if (!args.confirmationToken) {
@@ -317,20 +317,14 @@ export function registerCreateTransactionTool(
         transaction,
       };
 
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `${
-              deduplicated
-                ? 'Transação já existente retornada (idempotente)'
-                : 'Transação criada com sucesso'
-            }: ${transaction.description} (${transaction.id}).\n\n${JSON.stringify(
-              response
-            )}`,
-          },
-        ],
-      };
+      return jsonToolResult(
+        `${
+          deduplicated
+            ? 'Transação já existente retornada (idempotente)'
+            : 'Transação criada com sucesso'
+        }: ${transaction.description} (${transaction.id}).`,
+        response
+      );
     }
   );
 }

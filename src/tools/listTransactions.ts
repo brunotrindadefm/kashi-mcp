@@ -3,13 +3,11 @@ import { z } from 'zod';
 import type { KashiRepository } from '../data/repository.js';
 import { filterAndPaginateTransactions } from '../domain/accounting.js';
 import { isValidIsoDate } from '../domain/date.js';
-
-function errorResult(message: string) {
-  return {
-    isError: true as const,
-    content: [{ type: 'text' as const, text: message }],
-  };
-}
+import {
+  errorResult,
+  jsonToolResult,
+  TRUNCATION_WARNING,
+} from './helpers.js';
 
 export function registerListTransactionsTool(
   server: McpServer,
@@ -123,14 +121,20 @@ export function registerListTransactionsTool(
         );
       }
 
+      const includeIgnored = args.includeIgnored ?? false;
       const [categories, transactions] = await Promise.all([
         repo.listCategories(),
         repo.listTransactions({
           startDate: args.startDate,
           endDate: args.endDate,
-          includeIgnored: args.includeIgnored ?? true,
+          type: args.type,
+          source: args.source,
+          includeIgnored,
+          minAmount: args.minAmount,
+          maxAmount: args.maxAmount,
         }),
       ]);
+      const truncated = repo.wasLastListTruncated?.() === true;
 
       let page;
       try {
@@ -143,7 +147,7 @@ export function registerListTransactionsTool(
           source: args.source,
           sourceApp: args.sourceApp,
           queue: args.queue,
-          includeIgnored: args.includeIgnored,
+          includeIgnored,
           minAmount: args.minAmount,
           maxAmount: args.maxAmount,
           limit: args.limit,
@@ -158,16 +162,12 @@ export function registerListTransactionsTool(
 
       const summary = `${page.items.length} de ${page.totalCount} transação(ões) listada(s)${
         page.hasMore ? ' (há mais páginas)' : ''
-      }.`;
+      }.${truncated ? ` Aviso: ${TRUNCATION_WARNING}` : ''}`;
 
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `${summary}\n\n${JSON.stringify(page)}`,
-          },
-        ],
-      };
+      return jsonToolResult(
+        summary,
+        truncated ? { ...page, warning: TRUNCATION_WARNING } : page
+      );
     }
   );
 }

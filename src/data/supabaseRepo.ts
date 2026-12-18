@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { createClient } from '@supabase/supabase-js';
 import { normalizeText } from '../domain/classifier.js';
 import { getTodayInSaoPaulo } from '../domain/date.js';
+import { DEFAULT_CATEGORIES } from '../domain/defaultCategories.js';
 import type {
   Category,
   ClassificationRule,
@@ -10,7 +11,6 @@ import type {
   TransactionSource,
   UserProfile,
 } from '../domain/types.js';
-import { DEFAULT_CATEGORIES } from './demoRepo.js';
 import type { KashiRepository } from './repository.js';
 
 const TRANSACTION_PAGE_SIZE = 1000;
@@ -75,9 +75,28 @@ function mapRowToRule(row: Record<string, unknown>): ClassificationRule {
   };
 }
 
+function logSupabaseError(operation: string, error: unknown): void {
+  if (error && typeof error === 'object') {
+    const errObj = error as {
+      code?: unknown;
+      message?: unknown;
+      details?: unknown;
+      hint?: unknown;
+    };
+    console.error(`[kashi-mcp] Supabase error during ${operation}:`, {
+      code: errObj.code,
+      message: errObj.message,
+      details: errObj.details,
+      hint: errObj.hint,
+    });
+    return;
+  }
+  console.error(`[kashi-mcp] Supabase error during ${operation}:`, error);
+}
+
 /**
  * Creates a KashiRepository backed by Supabase PostgREST under the caller's
- * JWT (pure RLS — never uses SUPABASE_SERVICE_ROLE_KEY).
+ * JWT (pure RLS — never uses a service-role key).
  */
 export function createSupabaseUserRepository(
   supabaseUrl: string,
@@ -106,6 +125,8 @@ export function createSupabaseUserRepository(
     },
   });
 
+  let lastListTruncated = false;
+
   const findByExternalId = async (
     externalId: string
   ): Promise<Transaction | null> => {
@@ -117,7 +138,8 @@ export function createSupabaseUserRepository(
       .maybeSingle();
 
     if (error) {
-      throw new Error(`Failed to lookup transaction by externalId: ${error.message}`);
+      logSupabaseError('lookup transaction by externalId', error);
+      throw new Error('Failed to lookup transaction by externalId.');
     }
     if (!data) return null;
     return mapRowToTransaction(
@@ -131,6 +153,10 @@ export function createSupabaseUserRepository(
       return userId;
     },
 
+    wasLastListTruncated(): boolean {
+      return lastListTruncated;
+    },
+
     async getProfile(): Promise<UserProfile> {
       const { data, error } = await supabase
         .from('profiles')
@@ -139,7 +165,8 @@ export function createSupabaseUserRepository(
         .maybeSingle();
 
       if (error) {
-        throw new Error(`Failed to load user profile: ${error.message}`);
+        logSupabaseError('load user profile', error);
+        throw new Error('Failed to load user profile.');
       }
 
       if (!data) {
@@ -167,14 +194,12 @@ export function createSupabaseUserRepository(
         .order('created_at', { ascending: true });
 
       if (error) {
-        throw new Error(`Failed to load categories: ${error.message}`);
+        logSupabaseError('load categories', error);
+        throw new Error('Failed to load categories.');
       }
 
       if (!data || data.length === 0) {
-        return DEFAULT_CATEGORIES.map((c) => ({
-          ...c,
-          monthlyBudget: undefined,
-        }));
+        return DEFAULT_CATEGORIES.map((c) => ({ ...c }));
       }
 
       return data.map((row) => ({
@@ -199,7 +224,8 @@ export function createSupabaseUserRepository(
         .order('hit_count', { ascending: false });
 
       if (error) {
-        throw new Error(`Failed to load classification rules: ${error.message}`);
+        logSupabaseError('load classification rules', error);
+        throw new Error('Failed to load classification rules.');
       }
 
       return (data ?? []).map((row) =>
@@ -210,6 +236,7 @@ export function createSupabaseUserRepository(
     async listTransactions(
       filters?: TransactionFilters
     ): Promise<Transaction[]> {
+      lastListTruncated = false;
       const allRows: Record<string, unknown>[] = [];
 
       for (let page = 0; page < MAX_TRANSACTION_PAGES; page++) {
@@ -250,7 +277,8 @@ export function createSupabaseUserRepository(
           .range(from, to);
 
         if (error) {
-          throw new Error(`Failed to load transactions: ${error.message}`);
+          logSupabaseError('load transactions', error);
+          throw new Error('Failed to load transactions.');
         }
         if (!data || data.length === 0) {
           break;
@@ -259,6 +287,12 @@ export function createSupabaseUserRepository(
         allRows.push(...(data as Record<string, unknown>[]));
         if (data.length < TRANSACTION_PAGE_SIZE) {
           break;
+        }
+        if (page === MAX_TRANSACTION_PAGES - 1) {
+          lastListTruncated = true;
+          console.error(
+            `[kashi-mcp] Transaction query reached the ${MAX_TRANSACTION_PAGES * TRANSACTION_PAGE_SIZE}-row safety cap for user ${userId}; results may be truncated.`
+          );
         }
       }
 
@@ -276,7 +310,8 @@ export function createSupabaseUserRepository(
         .in('id', ids);
 
       if (error) {
-        throw new Error(`Failed to fetch transactions by IDs: ${error.message}`);
+        logSupabaseError('fetch transactions by IDs', error);
+        throw new Error('Failed to fetch transactions by IDs.');
       }
 
       return (data ?? []).map((row) =>
@@ -286,8 +321,6 @@ export function createSupabaseUserRepository(
         )
       );
     },
-
-    findTransactionByExternalId: findByExternalId,
 
     async createTransaction(
       tx: Transaction
@@ -351,8 +384,12 @@ export function createSupabaseUserRepository(
               deduplicated: true,
             };
           }
+          if (byId.error) {
+            logSupabaseError('lookup transaction after conflict', byId.error);
+          }
         }
-        throw new Error(`Failed to create transaction: ${error.message}`);
+        logSupabaseError('create transaction', error);
+        throw new Error('Failed to create transaction.');
       }
 
       return {
@@ -385,7 +422,7 @@ export function createSupabaseUserRepository(
       if (patch.sourceApp !== undefined) {
         updates.bank_name = patch.sourceApp ?? null;
       }
-      if (patch.note !== undefined) updates.note = patch.note ?? null;
+      if (patch.note !== undefined) updates.note = patch.note.trim() || null;
       if (patch.isRecurring !== undefined) {
         updates.is_recurring = Boolean(patch.isRecurring);
       }
@@ -408,7 +445,8 @@ export function createSupabaseUserRepository(
           .eq('id', id)
           .maybeSingle();
         if (error) {
-          throw new Error(`Failed to fetch transaction ${id}: ${error.message}`);
+          logSupabaseError(`fetch transaction ${id}`, error);
+          throw new Error(`Failed to fetch transaction ${id}.`);
         }
         if (!data) {
           throw new Error(`Transaction not found: ${id}`);
@@ -428,7 +466,8 @@ export function createSupabaseUserRepository(
         .maybeSingle();
 
       if (error) {
-        throw new Error(`Failed to update transaction ${id}: ${error.message}`);
+        logSupabaseError(`update transaction ${id}`, error);
+        throw new Error(`Failed to update transaction ${id}.`);
       }
       if (!data) {
         throw new Error(`Transaction not found: ${id}`);
@@ -450,20 +489,24 @@ export function createSupabaseUserRepository(
       }
 
       const nowIso = new Date().toISOString();
-      const { data: existing, error: lookupError } = await supabase
-        .from('classification_rules')
-        .select('*')
-        .eq('user_id', userId)
-        .eq('keyword', normalizedKeyword)
-        .maybeSingle();
 
-      if (lookupError) {
-        throw new Error(
-          `Failed to lookup classification rule: ${lookupError.message}`
-        );
-      }
+      const selectExistingRule = async () => {
+        const { data, error } = await supabase
+          .from('classification_rules')
+          .select('*')
+          .eq('user_id', userId)
+          .eq('keyword', normalizedKeyword)
+          .maybeSingle();
+        if (error) {
+          logSupabaseError('lookup classification rule', error);
+          throw new Error('Failed to lookup classification rule.');
+        }
+        return data as Record<string, unknown> | null;
+      };
 
-      if (existing) {
+      const updateExistingRule = async (
+        existing: Record<string, unknown>
+      ): Promise<ClassificationRule> => {
         const nextHitCount = Number(existing.hit_count || 1) + 1;
         const { data: updated, error: updateError } = await supabase
           .from('classification_rules')
@@ -479,11 +522,15 @@ export function createSupabaseUserRepository(
           .single();
 
         if (updateError || !updated) {
-          throw new Error(
-            `Failed to update classification rule: ${updateError?.message ?? 'Unknown error'}`
-          );
+          logSupabaseError('update classification rule', updateError);
+          throw new Error('Failed to update classification rule.');
         }
         return mapRowToRule(updated as Record<string, unknown>);
+      };
+
+      const existing = await selectExistingRule();
+      if (existing) {
+        return updateExistingRule(existing);
       }
 
       const newRule = {
@@ -496,19 +543,28 @@ export function createSupabaseUserRepository(
         updated_at: nowIso,
       };
 
-      const { data: upserted, error: upsertError } = await supabase
+      const { data: inserted, error: insertError } = await supabase
         .from('classification_rules')
-        .upsert(newRule, { onConflict: 'user_id,keyword' })
+        .insert(newRule)
         .select('*')
         .single();
 
-      if (upsertError || !upserted) {
-        throw new Error(
-          `Failed to upsert classification rule: ${upsertError?.message ?? 'Unknown error'}`
-        );
+      if (insertError) {
+        if (insertError.code === '23505') {
+          const conflicted = await selectExistingRule();
+          if (conflicted) {
+            return updateExistingRule(conflicted);
+          }
+        }
+        logSupabaseError('insert classification rule', insertError);
+        throw new Error('Failed to save classification rule.');
       }
 
-      return mapRowToRule(upserted as Record<string, unknown>);
+      if (!inserted) {
+        throw new Error('Failed to save classification rule.');
+      }
+
+      return mapRowToRule(inserted as Record<string, unknown>);
     },
   };
 }

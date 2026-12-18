@@ -2,13 +2,11 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { KashiRepository } from '../data/repository.js';
 import { detectRecurringExpenses } from '../domain/accounting.js';
-
-function formatBrl(value: number): string {
-  return value.toLocaleString('pt-BR', {
-    style: 'currency',
-    currency: 'BRL',
-  });
-}
+import {
+  formatBrl,
+  jsonToolResult,
+  TRUNCATION_WARNING,
+} from './helpers.js';
 
 export function registerGetRecurringExpensesTool(
   server: McpServer,
@@ -40,8 +38,9 @@ export function registerGetRecurringExpensesTool(
     async (args) => {
       const [categories, transactions] = await Promise.all([
         repo.listCategories(),
-        repo.listTransactions({ includeIgnored: false }),
+        repo.listTransactions({ type: 'expense', includeIgnored: false }),
       ]);
+      const truncated = repo.wasLastListTruncated?.() === true;
 
       const report = detectRecurringExpenses(
         transactions,
@@ -51,16 +50,12 @@ export function registerGetRecurringExpensesTool(
 
       const summary = `${report.items.length} despesa(s) recorrente(s) nos últimos ${report.monthsAnalyzed} mês(es); total mensal estimado de ${formatBrl(
         report.estimatedMonthlyTotal
-      )}.`;
+      )}.${truncated ? ` Aviso: ${TRUNCATION_WARNING}` : ''}`;
 
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `${summary}\n\n${JSON.stringify(report)}`,
-          },
-        ],
-      };
+      return jsonToolResult(
+        summary,
+        truncated ? { ...report, warning: TRUNCATION_WARNING } : report
+      );
     }
   );
 }

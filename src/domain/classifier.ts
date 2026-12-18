@@ -23,17 +23,18 @@ export function normalizeText(input: string): string {
  * so that user category selections can be remembered for future notifications.
  */
 export function extractMerchantKey(description: string): string {
-  const normalized = normalizeText(description);
+  const withoutSlashDates = description.replace(/\b\d{2}\/\d{2}\b/g, ' ');
+  const normalized = normalizeText(withoutSlashDates);
   const cleaned = normalized
     .replace(
       /^(estorno|pix enviado|pix recebido|compra cartao|debito automatico|pagamento|ted|doc)\s*/g,
       ''
     )
-    .replace(/\b(parcela\s*\d+\s*\d*|agendado|\d{2}\/\d{2})\b/g, '')
+    .replace(/\b(parcela(?:\s*\d+\s*\d*)?|agendado)\b/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 
-  if (!cleaned) return normalized;
+  if (!cleaned) return normalizeText(description);
   const tokens = cleaned.split(' ').filter((token) => token.length >= 2);
   return tokens.slice(0, 3).join(' ') || cleaned;
 }
@@ -467,24 +468,57 @@ function findCategoryForBuiltinGroup(
   return categories.find((c) => aliases.includes(normalizeText(c.name)));
 }
 
-export interface BuiltinCategoryRedirectGroup {
-  categoryName: string;
-  matchedCategory?: Category;
-  keywords: string[];
+interface CompiledKeywordEntry {
+  rawKeyword: string;
+  normalizedKw: string;
+  endsWithStar: boolean;
+  isShort: boolean;
+  hasStar: boolean;
+  regex?: RegExp;
+  noStarRegex?: RegExp;
 }
 
-/**
- * Returns the built-in default redirect dictionary mapped against the user's active categories.
- */
-export function getBuiltinCategoryRedirects(
-  categories: Category[]
-): BuiltinCategoryRedirectGroup[] {
-  return Object.entries(BUILTIN_KEYWORD_MAP).map(([categoryName, keywords]) => ({
-    categoryName,
-    matchedCategory: findCategoryForBuiltinGroup(categoryName, categories),
-    keywords: keywords.map((kw) => kw.trim()),
-  }));
+interface CompiledBuiltinGroup {
+  categoryName: string;
+  entries: CompiledKeywordEntry[];
 }
+
+const COMPILED_BUILTIN_GROUPS: CompiledBuiltinGroup[] = Object.entries(
+  BUILTIN_KEYWORD_MAP
+).map(([categoryName, keywords]) => {
+  const entries: CompiledKeywordEntry[] = [];
+  for (const kw of keywords) {
+    const normalizedKw = normalizeText(kw);
+    if (!normalizedKw) continue;
+
+    const endsWithStar = normalizedKw.endsWith('*');
+    const isShort = !endsWithStar && normalizedKw.length <= 3;
+    const hasStar = normalizedKw.includes('*');
+    const escaped = normalizedKw.replace(/\*/g, '\\*');
+
+    let regex: RegExp | undefined;
+    let noStarRegex: RegExp | undefined;
+    if (endsWithStar) {
+      regex = new RegExp(`(?:^|\\s)${escaped}`);
+    } else if (isShort) {
+      regex = new RegExp(`(?:^|\\s)${escaped}(?:$|\\s)`);
+      if (!hasStar) {
+        noStarRegex = new RegExp(`(?:^|\\s)${normalizedKw}(?:$|\\s)`);
+      }
+    }
+
+    entries.push({
+      rawKeyword: kw.trim(),
+      normalizedKw,
+      endsWithStar,
+      isShort,
+      hasStar,
+      regex,
+      noStarRegex,
+    });
+  }
+  return { categoryName, entries };
+});
 
 /**
  * Predicts the best category for a transaction description using:
@@ -557,8 +591,8 @@ export function classifyTransaction(
     | { category: Category; keyword: string; length: number }
     | null = null;
 
-  for (const [targetCategoryName, keywords] of Object.entries(BUILTIN_KEYWORD_MAP)) {
-    const category = findCategoryForBuiltinGroup(targetCategoryName, categories);
+  for (const group of COMPILED_BUILTIN_GROUPS) {
+    const category = findCategoryForBuiltinGroup(group.categoryName, categories);
     if (!category) continue;
     // Don't assign an expense-only category to a normal income unless it's a refund
     if (
@@ -569,26 +603,17 @@ export function classifyTransaction(
       continue;
     }
 
-    for (const kw of keywords) {
-      const normalizedKw = normalizeText(kw);
-      if (!normalizedKw) continue;
+    for (const entry of group.entries) {
+      const { normalizedKw } = entry;
 
-      const isMatched =
-        normalizedKw.endsWith('*')
-          ? new RegExp(
-              `(?:^|\\s)${normalizedKw.replace(/\*/g, '\\*')}`
-            ).test(normalizedDesc)
-          : normalizedKw.length <= 3
-            ? new RegExp(
-                `(?:^|\\s)${normalizedKw.replace(/\*/g, '\\*')}(?:$|\\s)`
-              ).test(normalizedDesc) ||
-              (!normalizedKw.includes('*') &&
-                new RegExp(`(?:^|\\s)${normalizedKw}(?:$|\\s)`).test(
-                  normalizedDescNoStar
-                ))
-            : normalizedDesc.includes(normalizedKw) ||
-              (!normalizedKw.includes('*') &&
-                normalizedDescNoStar.includes(normalizedKw));
+      const isMatched = entry.endsWithStar
+        ? entry.regex!.test(normalizedDesc)
+        : entry.isShort
+          ? entry.regex!.test(normalizedDesc) ||
+            (entry.noStarRegex !== undefined &&
+              entry.noStarRegex.test(normalizedDescNoStar))
+          : normalizedDesc.includes(normalizedKw) ||
+            (!entry.hasStar && normalizedDescNoStar.includes(normalizedKw));
 
       if (
         isMatched &&
@@ -596,7 +621,7 @@ export function classifyTransaction(
       ) {
         bestKeywordMatch = {
           category,
-          keyword: kw.trim(),
+          keyword: entry.rawKeyword,
           length: normalizedKw.length,
         };
       }

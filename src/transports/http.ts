@@ -14,8 +14,6 @@ import {
 } from '../security/auth.js';
 import { createKashiMcpServer } from '../server.js';
 
-const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
-
 let sharedDemoRepo: DemoRepository | null = null;
 
 function getSharedDemoRepo(email: string): DemoRepository {
@@ -35,58 +33,81 @@ function firstHeaderValue(
   return raw?.split(',')[0]?.trim() || undefined;
 }
 
-function isLocalhostHost(host: string): boolean {
-  const lower = host.toLowerCase();
+function isLocalhostHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
   return (
-    lower.startsWith('localhost') ||
-    lower.startsWith('127.0.0.1') ||
-    lower.startsWith('[::1]')
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '[::1]' ||
+    lower === '::1'
   );
+}
+
+function parseHttpOrigin(urlStr: string): { origin: string; hostname: string } | null {
+  try {
+    const parsed = new URL(urlStr.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return { origin: parsed.origin, hostname: parsed.hostname };
+  } catch {
+    return null;
+  }
 }
 
 export function resolveRequestPublicBaseUrl(
   req: IncomingMessage,
   config: KashiMcpConfig
 ): string {
-  if (process.env.KASHI_MCP_PUBLIC_URL?.trim()) {
-    return config.publicBaseUrl;
+  const configured = parseHttpOrigin(config.publicBaseUrl);
+  if (configured && !isLocalhostHostname(configured.hostname)) {
+    return configured.origin;
   }
 
   const host =
     firstHeaderValue(req.headers['x-forwarded-host']) ??
     firstHeaderValue(req.headers.host);
 
-  if (host && !isLocalhostHost(host)) {
-    const proto =
-      firstHeaderValue(req.headers['x-forwarded-proto']) ?? 'https';
-    return `${proto}://${host}`.replace(/\/+$/, '');
+  if (host && !/[\s"'\\/@?#]/.test(host)) {
+    const rawProto = (
+      firstHeaderValue(req.headers['x-forwarded-proto']) ?? 'https'
+    ).toLowerCase();
+    const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : null;
+    if (proto) {
+      const candidate = parseHttpOrigin(`${proto}://${host}`);
+      if (candidate && !isLocalhostHostname(candidate.hostname)) {
+        return candidate.origin;
+      }
+    }
   }
 
-  return config.publicBaseUrl;
+  return configured?.origin ?? `http://localhost:${config.port}`;
 }
 
-export function applyCorsHeaders(
+function applyCorsHeadersForOrigins(
   req: IncomingMessage,
   res: ServerResponse,
-  config: KashiMcpConfig
+  corsOrigins: string
 ): void {
-  const allowed = config.corsOrigins.trim();
+  const allowed = corsOrigins.trim() || '*';
   const origin = firstHeaderValue(req.headers.origin);
 
   if (allowed === '*') {
     res.setHeader('Access-Control-Allow-Origin', '*');
-  } else if (origin) {
-    const allowedList = allowed
-      .split(',')
-      .map((item) => item.trim())
-      .filter(Boolean);
-    if (allowedList.includes(origin)) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
+  } else {
+    res.setHeader('Vary', 'Origin');
+    if (origin) {
+      const allowedList = allowed
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean);
+      if (allowedList.includes(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+      }
     }
   }
 
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
     'Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version'
@@ -95,6 +116,34 @@ export function applyCorsHeaders(
     'Access-Control-Expose-Headers',
     'WWW-Authenticate, Mcp-Session-Id'
   );
+}
+
+export function applyCorsHeaders(
+  req: IncomingMessage,
+  res: ServerResponse,
+  config: KashiMcpConfig
+): void {
+  applyCorsHeadersForOrigins(req, res, config.corsOrigins);
+}
+
+export function handleConfigError(
+  req: IncomingMessage,
+  res: ServerResponse,
+  error: unknown
+): void {
+  console.error('[kashi-mcp] Configuration error:', error);
+  applyCorsHeadersForOrigins(
+    req,
+    res,
+    process.env.KASHI_MCP_CORS_ORIGINS?.trim() || '*'
+  );
+  res.setHeader('Cache-Control', 'no-store');
+  if (!res.headersSent) {
+    sendJson(res, 500, {
+      error: 'server_misconfigured',
+      error_description: 'Server configuration is invalid.',
+    });
+  }
 }
 
 function sendJson(
@@ -107,41 +156,15 @@ function sendJson(
   res.end(JSON.stringify(body));
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+function extractPreParsedBody(req: IncomingMessage): unknown {
   const preParsed = req as IncomingMessage & { body?: unknown };
-  if ('body' in preParsed && preParsed.body !== undefined) {
-    if (typeof preParsed.body === 'string') {
-      return preParsed.body.trim() ? JSON.parse(preParsed.body) : undefined;
-    }
-    return preParsed.body;
-  }
-
-  if (req.method !== 'POST') {
+  if (!('body' in preParsed) || preParsed.body === undefined) {
     return undefined;
   }
-
-  const chunks: Buffer[] = [];
-  let totalBytes = 0;
-
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    totalBytes += buf.length;
-    if (totalBytes > MAX_BODY_BYTES) {
-      throw new Error('Request body too large');
-    }
-    chunks.push(buf);
+  if (typeof preParsed.body === 'string') {
+    return preParsed.body.trim() ? JSON.parse(preParsed.body) : undefined;
   }
-
-  if (chunks.length === 0) {
-    return undefined;
-  }
-
-  const raw = Buffer.concat(chunks).toString('utf8').trim();
-  if (!raw) {
-    return undefined;
-  }
-
-  return JSON.parse(raw);
+  return preParsed.body;
 }
 
 export function handleOAuthMetadataRequest(
@@ -158,7 +181,18 @@ export function handleOAuthMetadataRequest(
   }
 
   if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.setHeader('Allow', 'GET, HEAD, OPTIONS');
+    res.setHeader('Cache-Control', 'no-store');
     sendJson(res, 405, { error: 'method_not_allowed' });
+    return;
+  }
+
+  res.setHeader('Cache-Control', 'no-store');
+  if (config.mode === 'supabase' && !config.supabaseUrl) {
+    sendJson(res, 500, {
+      error: 'server_misconfigured',
+      error_description: 'SUPABASE_URL is required in supabase mode.',
+    });
     return;
   }
 
@@ -167,7 +201,6 @@ export function handleOAuthMetadataRequest(
     publicBaseUrl,
     config.supabaseUrl
   );
-  res.setHeader('Cache-Control', 'no-store');
   sendJson(res, 200, metadata);
 }
 
@@ -181,6 +214,13 @@ export function handleHealthRequest(
   if (req.method === 'OPTIONS') {
     res.statusCode = 204;
     res.end();
+    return;
+  }
+
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.setHeader('Allow', 'GET, HEAD, OPTIONS');
+    res.setHeader('Cache-Control', 'no-store');
+    sendJson(res, 405, { error: 'method_not_allowed' });
     return;
   }
 
@@ -206,80 +246,98 @@ export async function handleMcpHttpRequest(
     return;
   }
 
-  let repo: KashiRepository;
-  if (config.mode === 'demo') {
-    repo = options?.demoRepo ?? getSharedDemoRepo(config.demoUserEmail);
-  } else {
-    if (!config.supabaseUrl || !config.supabaseAnonKey) {
-      sendJson(res, 500, {
-        error: 'server_misconfigured',
-        error_description:
-          'SUPABASE_URL and SUPABASE_ANON_KEY are required in supabase mode.',
-      });
-      return;
-    }
+  res.setHeader('Cache-Control', 'no-store');
 
-    const publicBaseUrl = resolveRequestPublicBaseUrl(req, config);
-    const authHeader = firstHeaderValue(req.headers.authorization);
-    const verified = await verifySupabaseBearerToken(
-      authHeader,
-      config.supabaseUrl,
-      config.supabaseAnonKey
-    );
-
-    if (!verified.ok) {
-      res.setHeader(
-        'WWW-Authenticate',
-        buildWwwAuthenticateHeader(
-          publicBaseUrl,
-          verified.error,
-          verified.description
-        )
-      );
-      sendJson(res, 401, {
-        error: verified.error,
-        error_description: verified.description,
-      });
-      return;
-    }
-
-    repo = createSupabaseUserRepository(
-      config.supabaseUrl,
-      config.supabaseAnonKey,
-      verified.accessToken,
-      verified.userId,
-      verified.email
-    );
-  }
-
-  let parsedBody: unknown;
-  try {
-    parsedBody = await readJsonBody(req);
-  } catch (error) {
-    const message =
-      error instanceof Error ? error.message : 'Invalid JSON request body';
-    sendJson(res, 400, {
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST, OPTIONS');
+    sendJson(res, 405, {
       jsonrpc: '2.0',
-      error: { code: -32700, message },
+      error: { code: -32000, message: 'Method not allowed.' },
       id: null,
     });
     return;
   }
 
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: undefined,
-  });
-  const server = createKashiMcpServer(repo, {
-    readOnly: config.readOnly,
-    confirmationSecret: config.confirmationSecret,
-  });
-
-  res.on('close', () => {
-    void server.close().catch(() => {});
-    void transport.close().catch(() => {});
-  });
-
   try {
+    let repo: KashiRepository;
+    if (config.mode === 'demo') {
+      repo = options?.demoRepo ?? getSharedDemoRepo(config.demoUserEmail);
+    } else {
+      if (!config.supabaseUrl || !config.supabaseAnonKey) {
+        sendJson(res, 500, {
+          error: 'server_misconfigured',
+          error_description:
+            'SUPABASE_URL and SUPABASE_ANON_KEY are required in supabase mode.',
+        });
+        return;
+      }
+
+      const publicBaseUrl = resolveRequestPublicBaseUrl(req, config);
+      const authHeader = firstHeaderValue(req.headers.authorization);
+      const verified = await verifySupabaseBearerToken(
+        authHeader,
+        config.supabaseUrl,
+        config.supabaseAnonKey
+      );
+
+      if (!verified.ok) {
+        if (verified.error === 'server_error') {
+          sendJson(res, 503, {
+            error: verified.error,
+            error_description: verified.description,
+          });
+          return;
+        }
+        res.setHeader(
+          'WWW-Authenticate',
+          buildWwwAuthenticateHeader(
+            publicBaseUrl,
+            verified.error,
+            verified.description
+          )
+        );
+        sendJson(res, 401, {
+          error: verified.error,
+          error_description: verified.description,
+        });
+        return;
+      }
+
+      repo = createSupabaseUserRepository(
+        config.supabaseUrl,
+        config.supabaseAnonKey,
+        verified.accessToken,
+        verified.userId,
+        verified.email
+      );
+    }
+
+    let parsedBody: unknown;
+    try {
+      parsedBody = extractPreParsedBody(req);
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Invalid JSON request body';
+      sendJson(res, 400, {
+        jsonrpc: '2.0',
+        error: { code: -32700, message },
+        id: null,
+      });
+      return;
+    }
+
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+    });
+    const server = createKashiMcpServer(repo, {
+      readOnly: config.readOnly,
+      confirmationSecret: config.confirmationSecret,
+    });
+
+    res.on('close', () => {
+      void server.close().catch(() => {});
+    });
+
     await server.connect(transport);
     await transport.handleRequest(req, res, parsedBody);
   } catch (error) {
@@ -298,33 +356,56 @@ export function createHttpServer(
   config: KashiMcpConfig,
   options?: { demoRepo?: KashiRepository }
 ): http.Server {
-  return http.createServer(async (req, res) => {
-    const pathname = new URL(
-      req.url || '/',
-      `http://${req.headers.host || 'localhost'}`
-    ).pathname;
+  return http.createServer((req, res) => {
+    void (async () => {
+      try {
+        const pathname = new URL(req.url || '/', 'http://localhost').pathname;
 
-    if (pathname === '/health') {
-      handleHealthRequest(req, res, config);
-      return;
-    }
+        if (pathname === '/health') {
+          handleHealthRequest(req, res, config);
+          return;
+        }
 
-    if (
-      pathname === '/.well-known/oauth-protected-resource' ||
-      pathname.startsWith('/.well-known/oauth-protected-resource/')
-    ) {
-      handleOAuthMetadataRequest(req, res, config);
-      return;
-    }
+        if (
+          pathname === '/.well-known/oauth-protected-resource' ||
+          pathname.startsWith('/.well-known/oauth-protected-resource/')
+        ) {
+          handleOAuthMetadataRequest(req, res, config);
+          return;
+        }
 
-    if (pathname === '/mcp') {
-      await handleMcpHttpRequest(req, res, config, options);
-      return;
-    }
+        if (pathname === '/mcp') {
+          await handleMcpHttpRequest(req, res, config, options);
+          return;
+        }
 
-    applyCorsHeaders(req, res, config);
-    sendJson(res, 404, { error: 'not_found' });
+        applyCorsHeaders(req, res, config);
+        sendJson(res, 404, { error: 'not_found' });
+      } catch (error) {
+        console.error('[kashi-mcp] Unhandled HTTP server error:', error);
+        applyCorsHeaders(req, res, config);
+        res.setHeader('Cache-Control', 'no-store');
+        if (!res.headersSent) {
+          sendJson(res, 500, { error: 'internal_server_error' });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      }
+    })();
   });
+}
+
+export function startHttpServer(
+  config: KashiMcpConfig,
+  options?: { demoRepo?: KashiRepository }
+): http.Server {
+  const server = createHttpServer(config, options);
+  server.listen(config.port, () => {
+    console.error(
+      `[kashi-mcp] Streamable HTTP server listening on http://localhost:${config.port}/mcp (mode=${config.mode}, readOnly=${config.readOnly})`
+    );
+  });
+  return server;
 }
 
 function isExecutedDirectly(): boolean {
@@ -346,10 +427,5 @@ function isExecutedDirectly(): boolean {
 
 if (isExecutedDirectly()) {
   const config = loadConfig();
-  const server = createHttpServer(config);
-  server.listen(config.port, () => {
-    console.error(
-      `[kashi-mcp] Streamable HTTP server listening on http://localhost:${config.port}/mcp (mode=${config.mode}, readOnly=${config.readOnly})`
-    );
-  });
+  startHttpServer(config);
 }

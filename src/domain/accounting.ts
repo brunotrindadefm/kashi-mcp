@@ -26,7 +26,8 @@ const MAX_PAGE_LIMIT = 50;
  * Rounds a monetary number to 2 decimal places (cents) to avoid IEEE-754 floating-point drift.
  */
 export function roundCurrency(value: number): number {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
+  const scaled = Math.round(Math.abs(value) * 100 + 1e-9) / 100;
+  return value < 0 && scaled !== 0 ? -scaled : scaled;
 }
 
 function computeNetSpent(transactions: Transaction[]): number {
@@ -101,21 +102,41 @@ export function computeSpendingSummary(
   const periodTxs = transactions.filter(
     (tx) => tx.date >= period.startDate && tx.date <= period.endDate
   );
-  const activeTxs = periodTxs.filter((tx) => !tx.isIgnored);
 
   const elapsedDays = getElapsedDaysInRange(period.startDate, period.endDate, now);
 
+  const activeTxs: Transaction[] = [];
   let expenseSum = 0;
   let refundSum = 0;
   let incomeSum = 0;
+  let expensesCount = 0;
+  let incomesCount = 0;
+  let refundsCount = 0;
+  let ignoredCount = 0;
+  let pendingReviewCount = 0;
+  let unreconciledCount = 0;
 
-  for (const tx of activeTxs) {
+  for (const tx of periodTxs) {
+    if (tx.isIgnored) {
+      ignoredCount += 1;
+      continue;
+    }
+    activeTxs.push(tx);
     if (tx.isRefund) {
       refundSum += tx.amount;
+      refundsCount += 1;
     } else if (tx.type === 'expense') {
       expenseSum += tx.amount;
+      expensesCount += 1;
     } else {
       incomeSum += tx.amount;
+      incomesCount += 1;
+    }
+    if (tx.pendingCategoryConfirmation) {
+      pendingReviewCount += 1;
+    }
+    if (!tx.reconciled) {
+      unreconciledCount += 1;
     }
   }
 
@@ -125,7 +146,10 @@ export function computeSpendingSummary(
   const dailyAverage = roundCurrency(totalSpent / Math.max(1, elapsedDays));
 
   const previousPeriod = getPreviousPeriodRange(period.startDate, period.endDate);
-  const previousTotalSpent = computeNetSpent(previousTransactions);
+  const previousPeriodTxs = previousTransactions.filter(
+    (tx) => tx.date >= previousPeriod.startDate && tx.date <= previousPeriod.endDate
+  );
+  const previousTotalSpent = computeNetSpent(previousPeriodTxs);
   const deltaAmount = roundCurrency(totalSpent - previousTotalSpent);
   const deltaPct =
     previousTotalSpent > 0
@@ -251,33 +275,6 @@ export function computeSpendingSummary(
     })
     .slice(0, 5);
 
-  let expensesCount = 0;
-  let incomesCount = 0;
-  let refundsCount = 0;
-  let ignoredCount = 0;
-  let pendingReviewCount = 0;
-  let unreconciledCount = 0;
-
-  for (const tx of periodTxs) {
-    if (tx.isIgnored) {
-      ignoredCount += 1;
-      continue;
-    }
-    if (tx.isRefund) {
-      refundsCount += 1;
-    } else if (tx.type === 'expense') {
-      expensesCount += 1;
-    } else {
-      incomesCount += 1;
-    }
-    if (tx.pendingCategoryConfirmation) {
-      pendingReviewCount += 1;
-    }
-    if (!tx.reconciled) {
-      unreconciledCount += 1;
-    }
-  }
-
   return {
     period: {
       startDate: period.startDate,
@@ -331,7 +328,8 @@ function computeMedian(values: number[]): number {
 export function detectRecurringExpenses(
   transactions: Transaction[],
   categories: Category[],
-  monthsBack = 3
+  monthsBack = 3,
+  now?: Date
 ): RecurringExpensesReport {
   const monthsAnalyzed = Math.max(1, Math.floor(monthsBack));
   const categoryMap = new Map(categories.map((c) => [c.id, c]));
@@ -348,7 +346,7 @@ export function detectRecurringExpenses(
     };
   }
 
-  let anchorYm = getTodayInSaoPaulo().slice(0, 7);
+  const todayYm = getTodayInSaoPaulo(now).slice(0, 7);
   let maxTxYm = '';
   for (const tx of eligibleBase) {
     const ym = tx.date.slice(0, 7);
@@ -356,12 +354,17 @@ export function detectRecurringExpenses(
       maxTxYm = ym;
     }
   }
-  if (maxTxYm) {
-    anchorYm = maxTxYm;
-  }
+  const anchorYm = maxTxYm
+    ? maxTxYm > todayYm
+      ? todayYm
+      : maxTxYm
+    : todayYm;
 
   const minYm = shiftYearMonth(anchorYm, -(monthsAnalyzed - 1));
-  const windowed = eligibleBase.filter((tx) => tx.date.slice(0, 7) >= minYm);
+  const windowed = eligibleBase.filter((tx) => {
+    const txYm = tx.date.slice(0, 7);
+    return txYm >= minYm && txYm <= anchorYm;
+  });
 
   const groups = new Map<string, Transaction[]>();
   for (const tx of windowed) {
@@ -465,9 +468,7 @@ export function filterAndPaginateTransactions(
     ? normalizeText(filters.sourceApp)
     : '';
 
-  const includeIgnored =
-    filters?.includeIgnored ??
-    (filters?.queue === 'pending_review' || filters?.queue === 'unreconciled');
+  const includeIgnored = filters?.includeIgnored ?? false;
 
   const filtered = transactions.filter((tx) => {
     if (!includeIgnored && tx.isIgnored) return false;
