@@ -409,4 +409,25 @@ describe('HTTP transport and OAuth 2.1 metadata', () => {
       else process.env.KASHI_MCP_READ_ONLY = prevReadOnly;
     }
   });
+
+  it('falls back to x-forwarded-host only when publicBaseUrl is localhost', async () => {
+    const config = makeConfig({
+      publicBaseUrl: 'http://localhost:3001',
+    });
+    const { server, baseUrl } = await startServer(config);
+    servers.push(server);
+
+    const metaRes = await fetch(
+      `${baseUrl}/.well-known/oauth-protected-resource`,
+      {
+        headers: {
+          'x-forwarded-host': 'preview.example.dev',
+          'x-forwarded-proto': 'https',
+        },
+      }
+    );
+    expect(metaRes.status).toBe(200);
+    const metaJson = (await metaRes.json()) as { resource: string };
+    expect(metaJson.resource).toBe('https://preview.example.dev/mcp');
+  });
 });

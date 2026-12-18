@@ -1,7 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { KashiRepository } from '../data/repository.js';
-import { jsonToolResult } from './helpers.js';
+import { jsonToolResult, withToolErrorBoundary } from './helpers.js';
 
 export function registerListCategoriesTool(
   server: McpServer,
@@ -26,20 +26,21 @@ export function registerListCategoriesTool(
         openWorldHint: false,
       },
     },
-    async (args) => {
-      const allCategories = await repo.listCategories();
-      const categories = args.type
-        ? allCategories.filter((cat) => cat.type === args.type)
-        : allCategories;
+    async (args) =>
+      withToolErrorBoundary('list_categories', async () => {
+        const allCategories = await repo.listCategories();
+        const categories = args.type
+          ? allCategories.filter((cat) => cat.type === args.type)
+          : allCategories;
 
-      const summary = `${categories.length} categoria(s) encontrada(s)${
-        args.type ? ` (tipo: ${args.type})` : ''
-      }.`;
+        const summary = `${categories.length} categoria(s) encontrada(s)${
+          args.type ? ` (tipo: ${args.type})` : ''
+        }.`;
 
-      return jsonToolResult(summary, {
-        total: categories.length,
-        categories,
-      });
-    }
+        return jsonToolResult(summary, {
+          total: categories.length,
+          categories,
+        });
+      })
   );
 }

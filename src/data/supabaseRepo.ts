@@ -322,6 +322,8 @@ export function createSupabaseUserRepository(
       );
     },
 
+    findTransactionByExternalId: findByExternalId,
+
     async createTransaction(
       tx: Transaction
     ): Promise<{ transaction: Transaction; deduplicated: boolean }> {

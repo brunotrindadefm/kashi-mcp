@@ -607,6 +607,13 @@ export class DemoRepository implements KashiRepository {
     );
   }
 
+  async findTransactionByExternalId(
+    externalId: string
+  ): Promise<Transaction | null> {
+    const found = this.transactions.find((tx) => tx.externalId === externalId);
+    return found ? clone(found) : null;
+  }
+
   async createTransaction(
     tx: Transaction
   ): Promise<{ transaction: Transaction; deduplicated: boolean }> {

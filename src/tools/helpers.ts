@@ -16,6 +16,20 @@ export function errorResult(message: string) {
   };
 }
 
+export async function withToolErrorBoundary<T>(
+  toolName: string,
+  fn: () => Promise<T>
+): Promise<T | ReturnType<typeof errorResult>> {
+  try {
+    return await fn();
+  } catch (error) {
+    console.error(`[kashi-mcp] Tool "${toolName}" failed:`, error);
+    return errorResult(
+      `Erro interno ao executar "${toolName}". Tente novamente em instantes.`
+    );
+  }
+}
+
 export function jsonToolResult(summary: string, payload: unknown) {
   return {
     content: [

@@ -7,6 +7,7 @@ import {
   errorResult,
   jsonToolResult,
   TRUNCATION_WARNING,
+  withToolErrorBoundary,
 } from './helpers.js';
 
 export function registerListTransactionsTool(
@@ -91,83 +92,86 @@ export function registerListTransactionsTool(
         openWorldHint: false,
       },
     },
-    async (args) => {
-      if (args.startDate !== undefined && !isValidIsoDate(args.startDate)) {
-        return errorResult(
-          'Parâmetro "startDate" inválido. Use o formato YYYY-MM-DD.'
-        );
-      }
-      if (args.endDate !== undefined && !isValidIsoDate(args.endDate)) {
-        return errorResult(
-          'Parâmetro "endDate" inválido. Use o formato YYYY-MM-DD.'
-        );
-      }
-      if (
-        args.startDate !== undefined &&
-        args.endDate !== undefined &&
-        args.startDate > args.endDate
-      ) {
-        return errorResult(
-          '"startDate" deve ser anterior ou igual a "endDate".'
-        );
-      }
-      if (
-        args.minAmount !== undefined &&
-        args.maxAmount !== undefined &&
-        args.minAmount > args.maxAmount
-      ) {
-        return errorResult(
-          '"minAmount" deve ser menor ou igual a "maxAmount".'
-        );
-      }
+    async (args) =>
+      withToolErrorBoundary('list_transactions', async () => {
+        if (args.startDate !== undefined && !isValidIsoDate(args.startDate)) {
+          return errorResult(
+            'Parâmetro "startDate" inválido. Use o formato YYYY-MM-DD.'
+          );
+        }
+        if (args.endDate !== undefined && !isValidIsoDate(args.endDate)) {
+          return errorResult(
+            'Parâmetro "endDate" inválido. Use o formato YYYY-MM-DD.'
+          );
+        }
+        if (
+          args.startDate !== undefined &&
+          args.endDate !== undefined &&
+          args.startDate > args.endDate
+        ) {
+          return errorResult(
+            '"startDate" deve ser anterior ou igual a "endDate".'
+          );
+        }
+        if (
+          args.minAmount !== undefined &&
+          args.maxAmount !== undefined &&
+          args.minAmount > args.maxAmount
+        ) {
+          return errorResult(
+            '"minAmount" deve ser menor ou igual a "maxAmount".'
+          );
+        }
 
-      const includeIgnored = args.includeIgnored ?? false;
-      const [categories, transactions] = await Promise.all([
-        repo.listCategories(),
-        repo.listTransactions({
-          startDate: args.startDate,
-          endDate: args.endDate,
-          type: args.type,
-          source: args.source,
-          includeIgnored,
-          minAmount: args.minAmount,
-          maxAmount: args.maxAmount,
-        }),
-      ]);
-      const truncated = repo.wasLastListTruncated?.() === true;
+        const includeIgnored = args.includeIgnored ?? false;
+        const [categories, transactions] = await Promise.all([
+          repo.listCategories(),
+          repo.listTransactions({
+            startDate: args.startDate,
+            endDate: args.endDate,
+            type: args.type,
+            source: args.source,
+            minAmount: args.minAmount,
+            maxAmount: args.maxAmount,
+            includeIgnored,
+          }),
+        ]);
+        const truncated = repo.wasLastListTruncated?.() === true;
 
-      let page;
-      try {
-        page = filterAndPaginateTransactions(transactions, categories, {
-          startDate: args.startDate,
-          endDate: args.endDate,
-          type: args.type,
-          category: args.category,
-          search: args.search,
-          source: args.source,
-          sourceApp: args.sourceApp,
-          queue: args.queue,
-          includeIgnored,
-          minAmount: args.minAmount,
-          maxAmount: args.maxAmount,
-          limit: args.limit,
-          cursor: args.cursor,
-          includeRawNotification: args.includeRawNotification,
-        });
-      } catch (error) {
-        return errorResult(
-          error instanceof Error ? error.message : 'Parâmetros de listagem inválidos.'
+        let page;
+        try {
+          page = filterAndPaginateTransactions(transactions, categories, {
+            startDate: args.startDate,
+            endDate: args.endDate,
+            type: args.type,
+            category: args.category,
+            search: args.search,
+            source: args.source,
+            sourceApp: args.sourceApp,
+            queue: args.queue,
+            includeIgnored,
+            minAmount: args.minAmount,
+            maxAmount: args.maxAmount,
+            limit: args.limit,
+            cursor: args.cursor,
+            includeRawNotification: args.includeRawNotification,
+          });
+        } catch (error) {
+          return errorResult(
+            error instanceof Error
+              ? error.message
+              : 'Parâmetros de listagem inválidos.'
+          );
+        }
+
+        const summary = `${page.items.length} de ${page.totalCount} transação(ões) listada(s)${
+          page.hasMore ? ' (há mais páginas)' : ''
+        }.${truncated ? ` Aviso: ${TRUNCATION_WARNING}` : ''}`;
+
+        return jsonToolResult(
+          summary,
+          truncated ? { ...page, warning: TRUNCATION_WARNING } : page
         );
-      }
-
-      const summary = `${page.items.length} de ${page.totalCount} transação(ões) listada(s)${
-        page.hasMore ? ' (há mais páginas)' : ''
-      }.${truncated ? ` Aviso: ${TRUNCATION_WARNING}` : ''}`;
-
-      return jsonToolResult(
-        summary,
-        truncated ? { ...page, warning: TRUNCATION_WARNING } : page
-      );
-    }
+      })
   );
 }

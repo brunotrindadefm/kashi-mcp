@@ -143,6 +143,118 @@ describe('data/supabaseRepo', () => {
     vi.restoreAllMocks();
   });
 
+  it('validates inputs and configures JWT-scoped stateless Supabase client', () => {
+    expect(() =>
+      createSupabaseUserRepository('', 'anon', 'jwt', 'user-1')
+    ).toThrow();
+    expect(() =>
+      createSupabaseUserRepository('https://x.supabase.co', 'anon', '', 'user-1')
+    ).toThrow();
+
+    const repo = createSupabaseUserRepository(
+      'https://x.supabase.co',
+      'anon-key',
+      'user-jwt-token',
+      'user-123',
+      'user@example.com'
+    );
+
+    expect(repo.getUserId()).toBe('user-123');
+    expect(mockCreateClient).toHaveBeenCalledWith(
+      'https://x.supabase.co',
+      'anon-key',
+      {
+        auth: {
+          persistSession: false,
+          autoRefreshToken: false,
+          detectSessionInUrl: false,
+        },
+        global: {
+          headers: {
+            Authorization: 'Bearer user-jwt-token',
+          },
+        },
+      }
+    );
+  });
+
+  it('pushes down PostgREST filters, scopes by user_id, and maps transaction rows including reconciled', async () => {
+    setQueryHandler(() => ({
+      data: [
+        makeDbRow({
+          id: 'tx-1',
+          external_id: 'ext-1',
+          description: 'iFood *Burger',
+          amount: '49.90',
+          category_id: 'cat-food',
+          pending_category_confirmation: true,
+          source: 'bank',
+          bank_name: 'Nubank',
+          reconciled: false,
+        }),
+        makeDbRow({
+          id: 'tx-2',
+          description: 'Extrato Importado',
+          amount: 120,
+          category_id: 'cat-market',
+          source: 'import',
+          bank_name: null,
+          reconciled: false,
+          date: '2026-04-09',
+        }),
+      ],
+      error: null,
+    }));
+
+    const repo = createSupabaseUserRepository(
+      'https://x.supabase.co',
+      'anon-key',
+      'user-jwt',
+      'user-123'
+    );
+
+    const txs = await repo.listTransactions({
+      startDate: '2026-04-01',
+      endDate: '2026-04-30',
+      type: 'expense',
+      source: 'notification',
+      includeIgnored: false,
+      minAmount: 10,
+      maxAmount: 200,
+    });
+
+    expect(txs).toHaveLength(2);
+    expect(txs[0]).toMatchObject({
+      id: 'tx-1',
+      externalId: 'ext-1',
+      amount: 49.9,
+      source: 'notification',
+      sourceApp: 'Nubank',
+      pendingCategoryConfirmation: true,
+      reconciled: false,
+    });
+    expect(txs[1]).toMatchObject({
+      id: 'tx-2',
+      source: 'import',
+      sourceApp: 'Extrato',
+      reconciled: true,
+    });
+
+    const call = recordedOps[0];
+    expect(call.table).toBe('transactions');
+    expect(call.filters).toEqual([
+      { op: 'eq', col: 'user_id', val: 'user-123' },
+      { op: 'gte', col: 'date', val: '2026-04-01' },
+      { op: 'lte', col: 'date', val: '2026-04-30' },
+      { op: 'eq', col: 'type', val: 'expense' },
+      { op: 'eq', col: 'source', val: 'bank' },
+      { op: 'eq', col: 'is_ignored', val: false },
+      { op: 'gte', col: 'amount', val: 10 },
+      { op: 'lte', col: 'amount', val: 200 },
+    ]);
+    expect(call.range).toEqual([0, 999]);
+  });
+
   it('paginates 1,000-row chunks and flags 15,000-row truncation with warning', async () => {
     const repo = createSupabaseUserRepository(
       'https://example.supabase.co',
@@ -151,7 +263,6 @@ describe('data/supabaseRepo', () => {
       'user-1'
     );
 
-    // 2 pages: 1000 rows then 250 rows (not truncated)
     setQueryHandler((op) => {
       const [from, to] = op.range ?? [0, 0];
       const count = from === 0 ? 1000 : 250;
@@ -169,18 +280,7 @@ describe('data/supabaseRepo', () => {
     expect(txs).toHaveLength(1250);
     expect(txs[0].source).toBe('notification');
     expect(repo.wasLastListTruncated?.()).toBe(false);
-    expect(recordedOps[0].filters).toContainEqual({
-      op: 'eq',
-      col: 'source',
-      val: 'bank',
-    });
-    expect(recordedOps[0].filters).toContainEqual({
-      op: 'eq',
-      col: 'is_ignored',
-      val: false,
-    });
 
-    // 15 full pages -> hits 15,000-row cap and exposes truncation warning
     const warnSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     setQueryHandler((op) => {
       const [from] = op.range ?? [0, 0];
@@ -197,13 +297,12 @@ describe('data/supabaseRepo', () => {
       expect.stringContaining('15000-row safety cap')
     );
 
-    // Subsequent non-truncated query resets flag
     setQueryHandler(() => ({ data: [makeDbRow()], error: null }));
     await repo.listTransactions();
     expect(repo.wasLastListTruncated?.()).toBe(false);
   });
 
-  it('recovers from 23505 unique conflict in createTransaction via external_id or id', async () => {
+  it('recovers from 23505 unique conflict in createTransaction and rejects non-23505 errors cleanly', async () => {
     const repo = createSupabaseUserRepository(
       'https://example.supabase.co',
       'anon-key',
@@ -232,11 +331,13 @@ describe('data/supabaseRepo', () => {
         expect((op.payload as Record<string, unknown>).source).toBe('bank');
         return {
           data: null,
-          error: { code: '23505', message: 'duplicate key value violates unique constraint' },
+          error: {
+            code: '23505',
+            message: 'duplicate key value violates unique constraint',
+          },
         };
       }
       lookupCount += 1;
-      // First pre-check returns null, conflict recovery returns existing row
       if (lookupCount === 1) {
         return { data: null, error: null };
       }
@@ -250,7 +351,7 @@ describe('data/supabaseRepo', () => {
     expect(result.deduplicated).toBe(true);
     expect(result.transaction.id).toBe('tx-existing');
 
-    // Also test 23505 recovery by id when externalId is absent
+    // 23505 recovery by id when externalId is absent
     resetRecorder();
     setQueryHandler((op) => {
       if (op.action === 'insert') {
@@ -272,28 +373,63 @@ describe('data/supabaseRepo', () => {
     });
     expect(byIdResult.deduplicated).toBe(true);
     expect(byIdResult.transaction.id).toBe('tx-no-ext');
-  });
 
-  it('normalizes cleared note to null and handles empty patch in updateTransaction', async () => {
-    const repo = createSupabaseUserRepository(
-      'https://example.supabase.co',
-      'anon-key',
-      'jwt-token',
-      'user-1'
-    );
-
+    // Non-23505 error throws sanitized error
+    vi.spyOn(console, 'error').mockImplementation(() => {});
     setQueryHandler((op) => {
-      if (op.action === 'update') {
-        expect((op.payload as Record<string, unknown>).note).toBeNull();
-        return { data: makeDbRow({ id: 'tx-1', note: null }), error: null };
+      if (op.action === 'insert') {
+        return {
+          data: null,
+          error: { code: '42501', message: 'row-level security policy violation' },
+        };
       }
       return { data: null, error: null };
     });
 
-    const cleared = await repo.updateTransaction('tx-1', { note: '   ' });
-    expect(cleared.note).toBeUndefined();
+    await expect(repo.createTransaction(tx)).rejects.toThrow(
+      'Failed to create transaction.'
+    );
+  });
 
-    // Empty patch executes select without update and throws clear not-found error
+  it('updateTransaction maps reconciled, normalizes cleared note to null, scopes by user_id, and handles empty patch', async () => {
+    const repo = createSupabaseUserRepository(
+      'https://example.supabase.co',
+      'anon-key',
+      'jwt-token',
+      'user-123'
+    );
+
+    setQueryHandler((op) => {
+      if (op.action === 'update') {
+        expect(op.payload).toEqual({
+          reconciled: true,
+          note: null,
+        });
+        expect(op.filters).toEqual([
+          { op: 'eq', col: 'id', val: 'tx-1' },
+          { op: 'eq', col: 'user_id', val: 'user-123' },
+        ]);
+        return {
+          data: makeDbRow({
+            id: 'tx-1',
+            note: null,
+            reconciled: true,
+            pending_category_confirmation: true,
+          }),
+          error: null,
+        };
+      }
+      return { data: null, error: null };
+    });
+
+    const updated = await repo.updateTransaction('tx-1', {
+      reconciled: true,
+      note: '   ',
+    });
+    expect(updated.note).toBeUndefined();
+    expect(updated.reconciled).toBe(true);
+    expect(updated.pendingCategoryConfirmation).toBe(true);
+
     setQueryHandler((op) => {
       expect(op.action).toBe('select');
       return { data: null, error: null };
@@ -312,7 +448,6 @@ describe('data/supabaseRepo', () => {
       'user-1'
     );
 
-    // 1. Fresh insert
     setQueryHandler((op) => {
       if (op.action === 'select') {
         return { data: null, error: null };
@@ -336,7 +471,6 @@ describe('data/supabaseRepo', () => {
     );
     expect(inserted.hitCount).toBe(1);
 
-    // 2. Concurrent insert hits 23505 -> re-selects and updates hit_count without changing primary key id
     resetRecorder();
     let selectCalls = 0;
     setQueryHandler((op) => {
@@ -391,22 +525,52 @@ describe('data/supabaseRepo', () => {
     expect(raced.id).toBe('rule-existing-id');
     expect(raced.hitCount).toBe(5);
 
-    await expect(repo.upsertClassificationRule('   ', 'cat-food')).rejects.toThrow(
-      'Classification rule keyword must not be empty.'
-    );
+    await expect(
+      repo.upsertClassificationRule('   ', 'cat-food')
+    ).rejects.toThrow('Classification rule keyword must not be empty.');
   });
 
-  it('falls back to DEFAULT_CATEGORIES when categories table is empty and sanitizes PostgREST errors', async () => {
+  it('scopes getTransactionsByIds, listCategories, listRules, getProfile, and sanitizes PostgREST errors', async () => {
     const repo = createSupabaseUserRepository(
       'https://example.supabase.co',
       'anon-key',
       'jwt-token',
-      'user-1'
+      'user-123',
+      'bruno@kashi.app'
     );
 
-    setQueryHandler(() => ({ data: [], error: null }));
+    setQueryHandler((op) => {
+      if (op.table === 'profiles') {
+        return { data: null, error: null };
+      }
+      return { data: [], error: null };
+    });
+
+    await repo.getTransactionsByIds(['tx-1', 'tx-2']);
     const categories = await repo.listCategories();
+    await repo.listRules();
+    const profile = await repo.getProfile();
+
     expect(categories).toEqual(DEFAULT_CATEGORIES);
+    expect(profile).toEqual({
+      id: 'user-123',
+      name: 'bruno',
+      email: 'bruno@kashi.app',
+      autoClassify: true,
+    });
+    expect(recordedOps[0].filters).toEqual([
+      { op: 'eq', col: 'user_id', val: 'user-123' },
+      { op: 'in', col: 'id', val: ['tx-1', 'tx-2'] },
+    ]);
+    expect(recordedOps[1].filters).toEqual([
+      { op: 'eq', col: 'user_id', val: 'user-123' },
+    ]);
+    expect(recordedOps[2].filters).toEqual([
+      { op: 'eq', col: 'user_id', val: 'user-123' },
+    ]);
+    expect(recordedOps[3].filters).toEqual([
+      { op: 'eq', col: 'id', val: 'user-123' },
+    ]);
 
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     setQueryHandler(() => ({

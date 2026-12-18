@@ -19,6 +19,7 @@ import {
   findCategoryByIdOrName,
   formatMissingCategoryError,
   jsonToolResult,
+  withToolErrorBoundary,
   type WriteToolOptions,
 } from './helpers.js';
 
@@ -133,198 +134,222 @@ export function registerCreateTransactionTool(
         openWorldHint: false,
       },
     },
-    async (args) => {
-      if (options.readOnly) {
-        return errorResult(
-          'Servidor em modo somente leitura (read-only). Criação de transações está desabilitada.'
+    async (args) =>
+      withToolErrorBoundary('create_transaction', async () => {
+        if (options.readOnly) {
+          return errorResult(
+            'Servidor em modo somente leitura (read-only). Criação de transações está desabilitada.'
+          );
+        }
+        if (
+          !options.confirmationSecret ||
+          options.confirmationSecret.trim().length < 16
+        ) {
+          return errorResult(
+            'Servidor sem segredo de confirmação válido configurado.'
+          );
+        }
+
+        const txDate = args.date ?? getTodayInSaoPaulo();
+        if (!isValidIsoDate(txDate)) {
+          return errorResult(
+            'Data inválida. Informe "date" no formato YYYY-MM-DD válido.'
+          );
+        }
+
+        const isRefund = Boolean(args.isRefund);
+        const effectiveType: TransactionType = isRefund ? 'income' : args.type;
+        const description = normalizeRefundDescription(
+          args.description,
+          isRefund
         );
-      }
-      if (
-        !options.confirmationSecret ||
-        options.confirmationSecret.trim().length < 16
-      ) {
-        return errorResult(
-          'Servidor sem segredo de confirmação válido configurado.'
-        );
-      }
+        const amount = roundCurrency(args.amount);
+        if (amount <= 0) {
+          return errorResult(
+            'Valor deve ser maior que zero após arredondamento.'
+          );
+        }
 
-      const txDate = args.date ?? getTodayInSaoPaulo();
-      if (!isValidIsoDate(txDate)) {
-        return errorResult(
-          'Data inválida. Informe "date" no formato YYYY-MM-DD válido.'
-        );
-      }
+        const sourceApp = args.sourceApp?.trim() || 'Kashi MCP';
+        const note = args.note?.trim() || undefined;
+        const isRecurring = Boolean(args.isRecurring);
 
-      const isRefund = Boolean(args.isRefund);
-      const effectiveType: TransactionType = isRefund ? 'income' : args.type;
-      const description = normalizeRefundDescription(
-        args.description,
-        isRefund
-      );
-      const amount = roundCurrency(args.amount);
-      if (amount <= 0) {
-        return errorResult('Valor deve ser maior que zero após arredondamento.');
-      }
+        let categories: Category[];
+        let resolvedCategory: Category | undefined;
+        if (args.category !== undefined) {
+          categories = await repo.listCategories();
+          resolvedCategory = findCategoryByIdOrName(args.category, categories);
+          if (!resolvedCategory) {
+            return errorResult(
+              formatMissingCategoryError(args.category, categories)
+            );
+          }
+        } else {
+          const [profile, loadedCategories, rules] = await Promise.all([
+            repo.getProfile(),
+            repo.listCategories(),
+            repo.listRules(),
+          ]);
+          categories = loadedCategories;
+          if (profile.autoClassify) {
+            const match = classifyTransaction(
+              description,
+              effectiveType,
+              categories,
+              rules
+            );
+            resolvedCategory =
+              categories.find((c) => c.id === match.categoryId) ??
+              pickFallbackCategory(effectiveType, categories);
+          } else {
+            resolvedCategory = pickFallbackCategory(effectiveType, categories);
+          }
+        }
 
-      const sourceApp = args.sourceApp?.trim() || 'Kashi MCP';
-      const note = args.note?.trim() || undefined;
-      const isRecurring = Boolean(args.isRecurring);
-
-      let categories: Category[];
-      let resolvedCategory: Category | undefined;
-      if (args.category !== undefined) {
-        categories = await repo.listCategories();
-        resolvedCategory = findCategoryByIdOrName(args.category, categories);
         if (!resolvedCategory) {
           return errorResult(
-            formatMissingCategoryError(args.category, categories)
+            'Nenhuma categoria disponível para associar à transação.'
           );
         }
-      } else {
-        const [profile, loadedCategories, rules] = await Promise.all([
-          repo.getProfile(),
-          repo.listCategories(),
-          repo.listRules(),
-        ]);
-        categories = loadedCategories;
-        if (profile.autoClassify) {
-          const match = classifyTransaction(
-            description,
-            effectiveType,
-            categories,
-            rules
+
+        const idempotencySeed = args.idempotencyKey
+          ? `key:${args.idempotencyKey}`
+          : JSON.stringify({
+              description,
+              amount,
+              type: effectiveType,
+              categoryId: resolvedCategory.id,
+              date: txDate,
+              sourceApp,
+              note: note ?? '',
+              isRefund,
+            });
+        const externalId = `mcp-${crypto
+          .createHash('sha256')
+          .update(idempotencySeed)
+          .digest('hex')
+          .slice(0, 16)}`;
+
+        const canonicalPayload = {
+          description,
+          amount,
+          type: effectiveType,
+          categoryId: resolvedCategory.id,
+          date: txDate,
+          sourceApp,
+          note: note ?? null,
+          isRecurring,
+          isRefund,
+          externalId,
+        };
+
+        const userId = repo.getUserId();
+
+        if (args.confirm !== true) {
+          const [existingDuplicate, pending] = await Promise.all([
+            repo.findTransactionByExternalId(externalId),
+            Promise.resolve(
+              createConfirmationToken(
+                'create_transaction',
+                userId,
+                canonicalPayload,
+                options.confirmationSecret
+              )
+            ),
+          ]);
+
+          const preview = {
+            ...canonicalPayload,
+            categoryName: resolvedCategory.name,
+          };
+
+          const duplicateMeta = existingDuplicate
+            ? {
+                duplicateDetected: true as const,
+                existingTransactionId: existingDuplicate.id,
+                duplicateWarning:
+                  'Já existe uma transação com o mesmo externalId. Confirmar sem alterações retornará o registro existente (deduplicated). Se esta for uma segunda compra legítima com os mesmos dados no mesmo dia, informe um "idempotencyKey" único.',
+              }
+            : {
+                duplicateDetected: false as const,
+              };
+
+          const response = {
+            status: 'approval_required',
+            preview,
+            ...duplicateMeta,
+            confirmationToken: pending.token,
+            expiresAt: pending.expiresAt,
+            instruction:
+              'Peça aprovação explícita ao usuário mostrando o resumo e só depois chame create_transaction novamente com confirm=true, os mesmos dados e confirmationToken.',
+          };
+
+          const duplicateNotice = existingDuplicate
+            ? ` Aviso: transação duplicada detectada (${existingDuplicate.id}); use um idempotencyKey único se desejar criar um novo lançamento.`
+            : '';
+
+          return jsonToolResult(
+            `Aprovação necessária para criar transação: ${description} (${amount.toFixed(
+              2
+            )} BRL, ${resolvedCategory.name}, ${txDate}).${duplicateNotice}`,
+            response
           );
-          resolvedCategory =
-            categories.find((c) => c.id === match.categoryId) ??
-            pickFallbackCategory(effectiveType, categories);
-        } else {
-          resolvedCategory = pickFallbackCategory(effectiveType, categories);
         }
-      }
 
-      if (!resolvedCategory) {
-        return errorResult(
-          'Nenhuma categoria disponível para associar à transação.'
-        );
-      }
+        if (!args.confirmationToken) {
+          return errorResult(
+            'confirmationToken é obrigatório quando confirm=true. Chame primeiro com confirm=false para obter o token.'
+          );
+        }
 
-      const idempotencySeed = args.idempotencyKey
-        ? `key:${args.idempotencyKey}`
-        : JSON.stringify({
-            description,
-            amount,
-            type: effectiveType,
-            categoryId: resolvedCategory.id,
-            date: txDate,
-            sourceApp,
-            note: note ?? '',
-            isRefund,
-          });
-      const externalId = `mcp-${crypto
-        .createHash('sha256')
-        .update(idempotencySeed)
-        .digest('hex')
-        .slice(0, 16)}`;
-
-      const canonicalPayload = {
-        description,
-        amount,
-        type: effectiveType,
-        categoryId: resolvedCategory.id,
-        date: txDate,
-        sourceApp,
-        note: note ?? null,
-        isRecurring,
-        isRefund,
-        externalId,
-      };
-
-      const userId = repo.getUserId();
-
-      if (args.confirm !== true) {
-        const pending = createConfirmationToken(
+        const verification = verifyConfirmationToken(
+          args.confirmationToken,
           'create_transaction',
           userId,
           canonicalPayload,
           options.confirmationSecret
         );
 
-        const preview = {
-          ...canonicalPayload,
-          categoryName: resolvedCategory.name,
+        if (!verification.ok) {
+          return errorResult(
+            `Token de confirmação inválido ou expirado (${verification.reason}). Gere uma nova prévia com confirm=false.`
+          );
+        }
+
+        const tx: Transaction = {
+          id: crypto.randomUUID(),
+          externalId,
+          description,
+          amount,
+          type: effectiveType,
+          categoryId: resolvedCategory.id,
+          pendingCategoryConfirmation: false,
+          source: 'manual',
+          sourceApp,
+          note,
+          isRecurring,
+          isIgnored: false,
+          isRefund,
+          reconciled: true,
+          date: txDate,
+          createdAt: new Date().toISOString(),
         };
 
+        const { transaction, deduplicated } = await repo.createTransaction(tx);
+
         const response = {
-          status: 'approval_required',
-          preview,
-          confirmationToken: pending.token,
-          expiresAt: pending.expiresAt,
-          instruction:
-            'Peça aprovação explícita ao usuário mostrando o resumo e só depois chame create_transaction novamente com confirm=true, os mesmos dados e confirmationToken.',
+          status: deduplicated ? 'deduplicated' : 'created',
+          transaction,
         };
 
         return jsonToolResult(
-          `Aprovação necessária para criar transação: ${description} (${amount.toFixed(
-            2
-          )} BRL, ${resolvedCategory.name}, ${txDate}).`,
+          `${
+            deduplicated
+              ? 'Transação já existente retornada (idempotente)'
+              : 'Transação criada com sucesso'
+          }: ${transaction.description} (${transaction.id}).`,
           response
         );
-      }
-
-      if (!args.confirmationToken) {
-        return errorResult(
-          'confirmationToken é obrigatório quando confirm=true. Chame primeiro com confirm=false para obter o token.'
-        );
-      }
-
-      const verification = verifyConfirmationToken(
-        args.confirmationToken,
-        'create_transaction',
-        userId,
-        canonicalPayload,
-        options.confirmationSecret
-      );
-
-      if (!verification.ok) {
-        return errorResult(
-          `Token de confirmação inválido ou expirado (${verification.reason}). Gere uma nova prévia com confirm=false.`
-        );
-      }
-
-      const tx: Transaction = {
-        id: crypto.randomUUID(),
-        externalId,
-        description,
-        amount,
-        type: effectiveType,
-        categoryId: resolvedCategory.id,
-        pendingCategoryConfirmation: false,
-        source: 'manual',
-        sourceApp,
-        note,
-        isRecurring,
-        isIgnored: false,
-        isRefund,
-        reconciled: true,
-        date: txDate,
-        createdAt: new Date().toISOString(),
-      };
-
-      const { transaction, deduplicated } = await repo.createTransaction(tx);
-
-      const response = {
-        status: deduplicated ? 'deduplicated' : 'created',
-        transaction,
-      };
-
-      return jsonToolResult(
-        `${
-          deduplicated
-            ? 'Transação já existente retornada (idempotente)'
-            : 'Transação criada com sucesso'
-        }: ${transaction.description} (${transaction.id}).`,
-        response
-      );
-    }
+      })
   );
 }

@@ -2,6 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DemoRepository } from '../src/data/demoRepo.js';
+import { getTodayInSaoPaulo, shiftYearMonth } from '../src/domain/date.js';
 import type {
   PaginatedTransactions,
   RecurringExpensesReport,
@@ -411,9 +412,17 @@ describe('Kashi MCP tools integration', () => {
     expect(rules.some((r) => r.keyword === learnedKeyword)).toBe(true);
   });
 
-  it('readOnly mode blocks write tools without mutating repository state', async () => {
+  it('readOnly mode omits write tools from tools/list and blocks write calls without mutating state', async () => {
     const ctx = await createConnectedClient({ readOnly: true });
     cleanups.push(ctx.close);
+
+    const { tools } = await ctx.client.listTools();
+    expect(tools.map((t) => t.name).sort()).toEqual([
+      'get_recurring_expenses',
+      'get_spending_summary',
+      'list_categories',
+      'list_transactions',
+    ]);
 
     const initialCount = (await ctx.repo.listTransactions({ includeIgnored: true }))
       .length;
@@ -442,7 +451,287 @@ describe('Kashi MCP tools integration', () => {
     ).toBe(initialCount);
   });
 
-  it('update_transactions preserves pendingCategoryConfirmation unless category or confirmCategory=true is passed', async () => {
+  it('pushes down DB filters in list_transactions and get_recurring_expenses', async () => {
+    const ctx = await createConnectedClient();
+    cleanups.push(ctx.close);
+
+    const listSpy = vi.spyOn(ctx.repo, 'listTransactions');
+
+    await ctx.client.callTool({
+      name: 'list_transactions',
+      arguments: {
+        startDate: '2026-01-01',
+        endDate: '2026-12-31',
+        type: 'expense',
+        source: 'notification',
+        minAmount: 10,
+        maxAmount: 500,
+      },
+    });
+    expect(listSpy).toHaveBeenLastCalledWith({
+      startDate: '2026-01-01',
+      endDate: '2026-12-31',
+      type: 'expense',
+      source: 'notification',
+      minAmount: 10,
+      maxAmount: 500,
+      includeIgnored: false,
+    });
+
+    await ctx.client.callTool({
+      name: 'list_transactions',
+      arguments: {
+        queue: 'unreconciled',
+      },
+    });
+    expect(listSpy).toHaveBeenLastCalledWith({
+      startDate: undefined,
+      endDate: undefined,
+      type: undefined,
+      source: undefined,
+      minAmount: undefined,
+      maxAmount: undefined,
+      includeIgnored: false,
+    });
+
+    await ctx.client.callTool({
+      name: 'list_transactions',
+      arguments: {
+        queue: 'unreconciled',
+        includeIgnored: true,
+      },
+    });
+    expect(listSpy).toHaveBeenLastCalledWith({
+      startDate: undefined,
+      endDate: undefined,
+      type: undefined,
+      source: undefined,
+      minAmount: undefined,
+      maxAmount: undefined,
+      includeIgnored: true,
+    });
+
+    await ctx.client.callTool({
+      name: 'get_recurring_expenses',
+      arguments: { monthsBack: 4 },
+    });
+    const expectedStartDate = `${shiftYearMonth(
+      getTodayInSaoPaulo().slice(0, 7),
+      -4
+    )}-01`;
+    expect(listSpy).toHaveBeenLastCalledWith({
+      type: 'expense',
+      includeIgnored: false,
+      startDate: expectedStartDate,
+    });
+  });
+
+  it('update_transactions preserves pendingCategoryConfirmation on unrelated edits, honors confirmCategory, and supports reconciled', async () => {
+    const ctx = await createConnectedClient();
+    cleanups.push(ctx.close);
+
+    const unreconciledRes = await ctx.client.callTool({
+      name: 'list_transactions',
+      arguments: { queue: 'unreconciled' },
+    });
+    const unreconciled = parseToolJson<PaginatedTransactions>(unreconciledRes);
+    const target = unreconciled.items.find((t) => t.pendingCategoryConfirmation);
+    expect(target).toBeDefined();
+
+    // 1. Unrelated note edit must NOT clear pendingCategoryConfirmation
+    const notePreviewRes = await ctx.client.callTool({
+      name: 'update_transactions',
+      arguments: {
+        transactionIds: [target!.id],
+        patch: { note: 'Verificar comprovante' },
+      },
+    });
+    const notePreview = parseToolJson<{
+      diffs: TransactionDiff[];
+      confirmationToken: string;
+    }>(notePreviewRes);
+    expect(
+      notePreview.diffs[0].changes.some(
+        (c) => c.field === 'pendingCategoryConfirmation'
+      )
+    ).toBe(false);
+
+    const noteCommitRes = await ctx.client.callTool({
+      name: 'update_transactions',
+      arguments: {
+        transactionIds: [target!.id],
+        patch: { note: 'Verificar comprovante' },
+        confirm: true,
+        confirmationToken: notePreview.confirmationToken,
+      },
+    });
+    expect(noteCommitRes.isError).toBeFalsy();
+    const [afterNote] = await ctx.repo.getTransactionsByIds([target!.id]);
+    expect(afterNote.note).toBe('Verificar comprovante');
+    expect(afterNote.pendingCategoryConfirmation).toBe(true);
+
+    // 2. Reconcile without touching pendingCategoryConfirmation; reject tampering of reconciled
+    const recPreviewRes = await ctx.client.callTool({
+      name: 'update_transactions',
+      arguments: {
+        transactionIds: [target!.id],
+        patch: { reconciled: true },
+      },
+    });
+    const recPreview = parseToolJson<{
+      diffs: TransactionDiff[];
+      confirmationToken: string;
+    }>(recPreviewRes);
+    expect(recPreview.diffs[0].changes).toEqual([
+      { field: 'reconciled', before: false, after: true },
+    ]);
+
+    const tamperedRecRes = await ctx.client.callTool({
+      name: 'update_transactions',
+      arguments: {
+        transactionIds: [target!.id],
+        patch: { reconciled: false },
+        confirm: true,
+        confirmationToken: recPreview.confirmationToken,
+      },
+    });
+    expect(tamperedRecRes.isError).toBe(true);
+
+    const recCommitRes = await ctx.client.callTool({
+      name: 'update_transactions',
+      arguments: {
+        transactionIds: [target!.id],
+        patch: { reconciled: true },
+        confirm: true,
+        confirmationToken: recPreview.confirmationToken,
+      },
+    });
+    expect(recCommitRes.isError).toBeFalsy();
+    const [afterRec] = await ctx.repo.getTransactionsByIds([target!.id]);
+    expect(afterRec.reconciled).toBe(true);
+    expect(afterRec.pendingCategoryConfirmation).toBe(true);
+
+    const postRecQueueRes = await ctx.client.callTool({
+      name: 'list_transactions',
+      arguments: { queue: 'unreconciled' },
+    });
+    const postRecQueue = parseToolJson<PaginatedTransactions>(postRecQueueRes);
+    expect(postRecQueue.items.some((t) => t.id === target!.id)).toBe(false);
+
+    // 3. Explicit confirmCategory: false keeps/sets pendingCategoryConfirmation = true without learning rules
+    const rulesBefore = await ctx.repo.listRules();
+    const unconfirmPreviewRes = await ctx.client.callTool({
+      name: 'update_transactions',
+      arguments: {
+        transactionIds: [target!.id],
+        patch: { category: 'Lazer', confirmCategory: false },
+        rememberRule: true,
+      },
+    });
+    const unconfirmPreview = parseToolJson<{
+      diffs: TransactionDiff[];
+      confirmationToken: string;
+    }>(unconfirmPreviewRes);
+    expect(unconfirmPreview.diffs[0].ruleToLearn).toBeUndefined();
+
+    const unconfirmCommitRes = await ctx.client.callTool({
+      name: 'update_transactions',
+      arguments: {
+        transactionIds: [target!.id],
+        patch: { category: 'Lazer', confirmCategory: false },
+        rememberRule: true,
+        confirm: true,
+        confirmationToken: unconfirmPreview.confirmationToken,
+      },
+    });
+    expect(unconfirmCommitRes.isError).toBeFalsy();
+    const [afterUnconfirm] = await ctx.repo.getTransactionsByIds([target!.id]);
+    expect(afterUnconfirm.categoryId).toBe('cat-leisure');
+    expect(afterUnconfirm.pendingCategoryConfirmation).toBe(true);
+    expect(await ctx.repo.listRules()).toHaveLength(rulesBefore.length);
+  });
+
+  it('create_transaction warns in preview when matching externalId already exists', async () => {
+    const ctx = await createConnectedClient();
+    cleanups.push(ctx.close);
+
+    const baseArgs = {
+      description: 'Café Especial',
+      amount: 18.5,
+      type: 'expense' as const,
+      category: 'Comida',
+      date: '2026-04-12',
+    };
+
+    const preview1Res = await ctx.client.callTool({
+      name: 'create_transaction',
+      arguments: baseArgs,
+    });
+    const preview1 = parseToolJson<{
+      duplicateDetected: boolean;
+      confirmationToken: string;
+    }>(preview1Res);
+    expect(preview1.duplicateDetected).toBe(false);
+
+    const commitRes = await ctx.client.callTool({
+      name: 'create_transaction',
+      arguments: {
+        ...baseArgs,
+        confirm: true,
+        confirmationToken: preview1.confirmationToken,
+      },
+    });
+    const committed = parseToolJson<{ transaction: { id: string } }>(commitRes);
+
+    const preview2Res = await ctx.client.callTool({
+      name: 'create_transaction',
+      arguments: baseArgs,
+    });
+    const preview2 = parseToolJson<{
+      duplicateDetected: boolean;
+      existingTransactionId?: string;
+      duplicateWarning?: string;
+    }>(preview2Res);
+    expect(preview2.duplicateDetected).toBe(true);
+    expect(preview2.existingTransactionId).toBe(committed.transaction.id);
+    expect(preview2.duplicateWarning).toContain('idempotencyKey');
+
+    const preview3Res = await ctx.client.callTool({
+      name: 'create_transaction',
+      arguments: { ...baseArgs, idempotencyKey: 'coffee-2' },
+    });
+    const preview3 = parseToolJson<{ duplicateDetected: boolean }>(preview3Res);
+    expect(preview3.duplicateDetected).toBe(false);
+  });
+
+  it('sanitizes unexpected repository errors in MCP tool responses without leaking internals', async () => {
+    const ctx = await createConnectedClient();
+    cleanups.push(ctx.close);
+
+    const secretDbMsg =
+      'permission denied for table public.transactions (PGSQL 42501)';
+    vi.spyOn(ctx.repo, 'listTransactions').mockRejectedValueOnce(
+      new Error(secretDbMsg)
+    );
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      const res = await ctx.client.callTool({
+        name: 'list_transactions',
+        arguments: {},
+      });
+      expect(res.isError).toBe(true);
+      const text = (res.content as Array<{ text?: string }>)[0]?.text ?? '';
+      expect(text).toContain('Erro interno');
+      expect(text).not.toContain('PGSQL');
+      expect(text).not.toContain('permission denied');
+      expect(consoleSpy).toHaveBeenCalled();
+    } finally {
+      consoleSpy.mockRestore();
+    }
+  });
+
+  it('update_transactions preserves pendingCategoryConfirmation on note, isRecurring, and confirmCategory=false and clears on confirmCategory=true', async () => {
     const ctx = await createConnectedClient();
     cleanups.push(ctx.close);
 
@@ -454,7 +743,6 @@ describe('Kashi MCP tools integration', () => {
     const targetTx = pending.items[0];
     expect(targetTx.pendingCategoryConfirmation).toBe(true);
 
-    // Updating note, isRecurring, or confirmCategory: false must NOT clear pendingCategoryConfirmation
     for (const patch of [
       { note: 'Revisar depois' },
       { isRecurring: true },
@@ -492,7 +780,6 @@ describe('Kashi MCP tools integration', () => {
       expect(afterTx.pendingCategoryConfirmation).toBe(true);
     }
 
-    // Passing confirmCategory: true clears pendingCategoryConfirmation
     const confirmPreviewRes = await ctx.client.callTool({
       name: 'update_transactions',
       arguments: {
@@ -554,7 +841,6 @@ describe('Kashi MCP tools integration', () => {
     });
     expect(refundTypeRes.isError).toBe(true);
 
-    // Clearing note with empty string removes note
     const clearPreviewRes = await ctx.client.callTool({
       name: 'update_transactions',
       arguments: {
@@ -584,7 +870,6 @@ describe('Kashi MCP tools integration', () => {
     const [clearedTx] = await ctx.repo.getTransactionsByIds([notedTx.id]);
     expect(clearedTx.note).toBeUndefined();
 
-    // Batch partial failure via Promise.allSettled
     const batchPreviewRes = await ctx.client.callTool({
       name: 'update_transactions',
       arguments: {

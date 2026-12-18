@@ -2,10 +2,12 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { KashiRepository } from '../data/repository.js';
 import { detectRecurringExpenses } from '../domain/accounting.js';
+import { getTodayInSaoPaulo, shiftYearMonth } from '../domain/date.js';
 import {
   formatBrl,
   jsonToolResult,
   TRUNCATION_WARNING,
+  withToolErrorBoundary,
 } from './helpers.js';
 
 export function registerGetRecurringExpensesTool(
@@ -35,27 +37,37 @@ export function registerGetRecurringExpensesTool(
         openWorldHint: false,
       },
     },
-    async (args) => {
-      const [categories, transactions] = await Promise.all([
-        repo.listCategories(),
-        repo.listTransactions({ type: 'expense', includeIgnored: false }),
-      ]);
-      const truncated = repo.wasLastListTruncated?.() === true;
+    async (args) =>
+      withToolErrorBoundary('get_recurring_expenses', async () => {
+        // Cover monthsBack plus a 1-month buffer so an early-month day with no
+        // current-month expenses yet still anchors the full requested window.
+        const currentYm = getTodayInSaoPaulo().slice(0, 7);
+        const startDate = `${shiftYearMonth(currentYm, -args.monthsBack)}-01`;
 
-      const report = detectRecurringExpenses(
-        transactions,
-        categories,
-        args.monthsBack
-      );
+        const [categories, transactions] = await Promise.all([
+          repo.listCategories(),
+          repo.listTransactions({
+            type: 'expense',
+            includeIgnored: false,
+            startDate,
+          }),
+        ]);
+        const truncated = repo.wasLastListTruncated?.() === true;
 
-      const summary = `${report.items.length} despesa(s) recorrente(s) nos últimos ${report.monthsAnalyzed} mês(es); total mensal estimado de ${formatBrl(
-        report.estimatedMonthlyTotal
-      )}.${truncated ? ` Aviso: ${TRUNCATION_WARNING}` : ''}`;
+        const report = detectRecurringExpenses(
+          transactions,
+          categories,
+          args.monthsBack
+        );
 
-      return jsonToolResult(
-        summary,
-        truncated ? { ...report, warning: TRUNCATION_WARNING } : report
-      );
-    }
+        const summary = `${report.items.length} despesa(s) recorrente(s) nos últimos ${report.monthsAnalyzed} mês(es); total mensal estimado de ${formatBrl(
+          report.estimatedMonthlyTotal
+        )}.${truncated ? ` Aviso: ${TRUNCATION_WARNING}` : ''}`;
+
+        return jsonToolResult(
+          summary,
+          truncated ? { ...report, warning: TRUNCATION_WARNING } : report
+        );
+      })
   );
 }

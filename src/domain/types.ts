@@ -139,9 +139,11 @@ export interface SpendingSummary {
     dailyAverage: number;
   };
   pace: {
+    comparisonWindow: 'mtd' | 'full_period';
     previousStartDate: string;
     previousEndDate: string;
     previousTotalSpent: number;
+    previousFullPeriodTotalSpent: number;
     deltaAmount: number;
     deltaPct: number | null;
   };

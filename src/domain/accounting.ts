@@ -1,7 +1,7 @@
 import { extractMerchantKey, normalizeText } from './classifier.js';
 import {
   getElapsedDaysInRange,
-  getPreviousPeriodRange,
+  getPreviousComparisonRange,
   getTodayInSaoPaulo,
   shiftYearMonth,
 } from './date.js';
@@ -145,11 +145,22 @@ export function computeSpendingSummary(
   const balance = roundCurrency(totalIncome - totalSpent);
   const dailyAverage = roundCurrency(totalSpent / Math.max(1, elapsedDays));
 
-  const previousPeriod = getPreviousPeriodRange(period.startDate, period.endDate);
-  const previousPeriodTxs = previousTransactions.filter(
-    (tx) => tx.date >= previousPeriod.startDate && tx.date <= previousPeriod.endDate
+  const previousRange = getPreviousComparisonRange(
+    period.startDate,
+    period.endDate,
+    now
   );
-  const previousTotalSpent = computeNetSpent(previousPeriodTxs);
+  const prevWindowTxs = previousTransactions.filter(
+    (tx) =>
+      tx.date >= previousRange.startDate && tx.date <= previousRange.endDate
+  );
+  const prevFullTxs = previousTransactions.filter(
+    (tx) =>
+      tx.date >= previousRange.fullStartDate &&
+      tx.date <= previousRange.fullEndDate
+  );
+  const previousTotalSpent = computeNetSpent(prevWindowTxs);
+  const previousFullPeriodTotalSpent = computeNetSpent(prevFullTxs);
   const deltaAmount = roundCurrency(totalSpent - previousTotalSpent);
   const deltaPct =
     previousTotalSpent > 0
@@ -288,9 +299,11 @@ export function computeSpendingSummary(
       dailyAverage,
     },
     pace: {
-      previousStartDate: previousPeriod.startDate,
-      previousEndDate: previousPeriod.endDate,
+      comparisonWindow: previousRange.comparisonWindow,
+      previousStartDate: previousRange.startDate,
+      previousEndDate: previousRange.endDate,
       previousTotalSpent,
+      previousFullPeriodTotalSpent,
       deltaAmount,
       deltaPct,
     },
