@@ -166,4 +166,78 @@ describe('HTTP transport and OAuth 2.1 metadata', () => {
       await client.close();
     }
   });
+
+  it('prefers configured non-localhost publicBaseUrl over spoofed x-forwarded-host headers', async () => {
+    const prevEnv = process.env.KASHI_MCP_PUBLIC_URL;
+    delete process.env.KASHI_MCP_PUBLIC_URL;
+
+    try {
+      const config = makeConfig({
+        publicBaseUrl: 'https://kashi-mcp.vercel.app',
+      });
+      const { server, baseUrl } = await startServer(config);
+      servers.push(server);
+
+      const metaRes = await fetch(
+        `${baseUrl}/.well-known/oauth-protected-resource`,
+        {
+          headers: {
+            'x-forwarded-host': 'attacker.evil',
+            'x-forwarded-proto': 'http',
+          },
+        }
+      );
+      expect(metaRes.status).toBe(200);
+      const metaJson = (await metaRes.json()) as { resource: string };
+      expect(metaJson.resource).toBe('https://kashi-mcp.vercel.app/mcp');
+
+      const unauthRes = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-forwarded-host': 'attacker.evil',
+          'x-forwarded-proto': 'http',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      });
+      expect(unauthRes.status).toBe(401);
+      expect(unauthRes.headers.get('www-authenticate')).toContain(
+        'resource_metadata="https://kashi-mcp.vercel.app/.well-known/oauth-protected-resource"'
+      );
+    } finally {
+      if (prevEnv !== undefined) {
+        process.env.KASHI_MCP_PUBLIC_URL = prevEnv;
+      }
+    }
+  });
+
+  it('falls back to x-forwarded-host only when publicBaseUrl is localhost and KASHI_MCP_PUBLIC_URL is unset', async () => {
+    const prevEnv = process.env.KASHI_MCP_PUBLIC_URL;
+    delete process.env.KASHI_MCP_PUBLIC_URL;
+
+    try {
+      const config = makeConfig({
+        publicBaseUrl: 'http://localhost:3001',
+      });
+      const { server, baseUrl } = await startServer(config);
+      servers.push(server);
+
+      const metaRes = await fetch(
+        `${baseUrl}/.well-known/oauth-protected-resource`,
+        {
+          headers: {
+            'x-forwarded-host': 'preview.example.dev',
+            'x-forwarded-proto': 'https',
+          },
+        }
+      );
+      expect(metaRes.status).toBe(200);
+      const metaJson = (await metaRes.json()) as { resource: string };
+      expect(metaJson.resource).toBe('https://preview.example.dev/mcp');
+    } finally {
+      if (prevEnv !== undefined) {
+        process.env.KASHI_MCP_PUBLIC_URL = prevEnv;
+      }
+    }
+  });
 });

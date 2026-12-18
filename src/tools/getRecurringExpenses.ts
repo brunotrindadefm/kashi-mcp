@@ -2,6 +2,8 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { KashiRepository } from '../data/repository.js';
 import { detectRecurringExpenses } from '../domain/accounting.js';
+import { getTodayInSaoPaulo, shiftYearMonth } from '../domain/date.js';
+import { withToolErrorBoundary } from './errors.js';
 
 function formatBrl(value: number): string {
   return value.toLocaleString('pt-BR', {
@@ -37,30 +39,40 @@ export function registerGetRecurringExpensesTool(
         openWorldHint: false,
       },
     },
-    async (args) => {
-      const [categories, transactions] = await Promise.all([
-        repo.listCategories(),
-        repo.listTransactions({ includeIgnored: false }),
-      ]);
+    async (args) =>
+      withToolErrorBoundary('get_recurring_expenses', async () => {
+        // Cover monthsBack plus a 1-month buffer so an early-month day with no
+        // current-month expenses yet still anchors the full requested window.
+        const currentYm = getTodayInSaoPaulo().slice(0, 7);
+        const startDate = `${shiftYearMonth(currentYm, -args.monthsBack)}-01`;
 
-      const report = detectRecurringExpenses(
-        transactions,
-        categories,
-        args.monthsBack
-      );
+        const [categories, transactions] = await Promise.all([
+          repo.listCategories(),
+          repo.listTransactions({
+            type: 'expense',
+            includeIgnored: false,
+            startDate,
+          }),
+        ]);
 
-      const summary = `${report.items.length} despesa(s) recorrente(s) nos últimos ${report.monthsAnalyzed} mês(es); total mensal estimado de ${formatBrl(
-        report.estimatedMonthlyTotal
-      )}.`;
+        const report = detectRecurringExpenses(
+          transactions,
+          categories,
+          args.monthsBack
+        );
 
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `${summary}\n\n${JSON.stringify(report)}`,
-          },
-        ],
-      };
-    }
+        const summary = `${report.items.length} despesa(s) recorrente(s) nos últimos ${report.monthsAnalyzed} mês(es); total mensal estimado de ${formatBrl(
+          report.estimatedMonthlyTotal
+        )}.`;
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `${summary}\n\n${JSON.stringify(report)}`,
+            },
+          ],
+        };
+      })
   );
 }

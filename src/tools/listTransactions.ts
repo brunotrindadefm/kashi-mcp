@@ -3,13 +3,7 @@ import { z } from 'zod';
 import type { KashiRepository } from '../data/repository.js';
 import { filterAndPaginateTransactions } from '../domain/accounting.js';
 import { isValidIsoDate } from '../domain/date.js';
-
-function errorResult(message: string) {
-  return {
-    isError: true as const,
-    content: [{ type: 'text' as const, text: message }],
-  };
-}
+import { toolErrorResult, withToolErrorBoundary } from './errors.js';
 
 export function registerListTransactionsTool(
   server: McpServer,
@@ -93,81 +87,92 @@ export function registerListTransactionsTool(
         openWorldHint: false,
       },
     },
-    async (args) => {
-      if (args.startDate !== undefined && !isValidIsoDate(args.startDate)) {
-        return errorResult(
-          'Parâmetro "startDate" inválido. Use o formato YYYY-MM-DD.'
-        );
-      }
-      if (args.endDate !== undefined && !isValidIsoDate(args.endDate)) {
-        return errorResult(
-          'Parâmetro "endDate" inválido. Use o formato YYYY-MM-DD.'
-        );
-      }
-      if (
-        args.startDate !== undefined &&
-        args.endDate !== undefined &&
-        args.startDate > args.endDate
-      ) {
-        return errorResult(
-          '"startDate" deve ser anterior ou igual a "endDate".'
-        );
-      }
-      if (
-        args.minAmount !== undefined &&
-        args.maxAmount !== undefined &&
-        args.minAmount > args.maxAmount
-      ) {
-        return errorResult(
-          '"minAmount" deve ser menor ou igual a "maxAmount".'
-        );
-      }
+    async (args) =>
+      withToolErrorBoundary('list_transactions', async () => {
+        if (args.startDate !== undefined && !isValidIsoDate(args.startDate)) {
+          return toolErrorResult(
+            'Parâmetro "startDate" inválido. Use o formato YYYY-MM-DD.'
+          );
+        }
+        if (args.endDate !== undefined && !isValidIsoDate(args.endDate)) {
+          return toolErrorResult(
+            'Parâmetro "endDate" inválido. Use o formato YYYY-MM-DD.'
+          );
+        }
+        if (
+          args.startDate !== undefined &&
+          args.endDate !== undefined &&
+          args.startDate > args.endDate
+        ) {
+          return toolErrorResult(
+            '"startDate" deve ser anterior ou igual a "endDate".'
+          );
+        }
+        if (
+          args.minAmount !== undefined &&
+          args.maxAmount !== undefined &&
+          args.minAmount > args.maxAmount
+        ) {
+          return toolErrorResult(
+            '"minAmount" deve ser menor ou igual a "maxAmount".'
+          );
+        }
 
-      const [categories, transactions] = await Promise.all([
-        repo.listCategories(),
-        repo.listTransactions({
-          startDate: args.startDate,
-          endDate: args.endDate,
-          includeIgnored: args.includeIgnored ?? true,
-        }),
-      ]);
+        const effectiveIncludeIgnored =
+          args.includeIgnored ??
+          (args.queue === 'pending_review' || args.queue === 'unreconciled');
 
-      let page;
-      try {
-        page = filterAndPaginateTransactions(transactions, categories, {
-          startDate: args.startDate,
-          endDate: args.endDate,
-          type: args.type,
-          category: args.category,
-          search: args.search,
-          source: args.source,
-          sourceApp: args.sourceApp,
-          queue: args.queue,
-          includeIgnored: args.includeIgnored,
-          minAmount: args.minAmount,
-          maxAmount: args.maxAmount,
-          limit: args.limit,
-          cursor: args.cursor,
-          includeRawNotification: args.includeRawNotification,
-        });
-      } catch (error) {
-        return errorResult(
-          error instanceof Error ? error.message : 'Parâmetros de listagem inválidos.'
-        );
-      }
+        const [categories, transactions] = await Promise.all([
+          repo.listCategories(),
+          repo.listTransactions({
+            startDate: args.startDate,
+            endDate: args.endDate,
+            type: args.type,
+            source: args.source,
+            minAmount: args.minAmount,
+            maxAmount: args.maxAmount,
+            includeIgnored: effectiveIncludeIgnored,
+          }),
+        ]);
 
-      const summary = `${page.items.length} de ${page.totalCount} transação(ões) listada(s)${
-        page.hasMore ? ' (há mais páginas)' : ''
-      }.`;
+        let page;
+        try {
+          page = filterAndPaginateTransactions(transactions, categories, {
+            startDate: args.startDate,
+            endDate: args.endDate,
+            type: args.type,
+            category: args.category,
+            search: args.search,
+            source: args.source,
+            sourceApp: args.sourceApp,
+            queue: args.queue,
+            includeIgnored: args.includeIgnored,
+            minAmount: args.minAmount,
+            maxAmount: args.maxAmount,
+            limit: args.limit,
+            cursor: args.cursor,
+            includeRawNotification: args.includeRawNotification,
+          });
+        } catch (error) {
+          return toolErrorResult(
+            error instanceof Error
+              ? error.message
+              : 'Parâmetros de listagem inválidos.'
+          );
+        }
 
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `${summary}\n\n${JSON.stringify(page)}`,
-          },
-        ],
-      };
-    }
+        const summary = `${page.items.length} de ${page.totalCount} transação(ões) listada(s)${
+          page.hasMore ? ' (há mais páginas)' : ''
+        }.`;
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `${summary}\n\n${JSON.stringify(page)}`,
+            },
+          ],
+        };
+      })
   );
 }

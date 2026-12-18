@@ -82,4 +82,36 @@ describe('MCP protocol integration', () => {
       await Promise.all([client.close(), server.close()]);
     }
   });
+
+  it('omits write tools from tools/list when readOnly is true', async () => {
+    const repo = new DemoRepository();
+    const server = createKashiMcpServer(repo, {
+      readOnly: true,
+      confirmationSecret: 'test-secret-0123456789abcdef',
+    });
+    const client = new Client({
+      name: 'mcp-readonly-client',
+      version: '1.0.0',
+    });
+
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    try {
+      const { tools } = await client.listTools();
+      expect(tools.map((t) => t.name).sort()).toEqual([
+        'get_recurring_expenses',
+        'get_spending_summary',
+        'list_categories',
+        'list_transactions',
+      ]);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
 });

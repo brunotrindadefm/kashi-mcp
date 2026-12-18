@@ -21,8 +21,11 @@ export function registerKashiTools(
   registerListTransactionsTool(server, repo);
   registerGetRecurringExpensesTool(server, repo);
   registerListCategoriesTool(server, repo);
-  registerCreateTransactionTool(server, repo, options);
-  registerUpdateTransactionsTool(server, repo, options);
+
+  if (!options.readOnly) {
+    registerCreateTransactionTool(server, repo, options);
+    registerUpdateTransactionsTool(server, repo, options);
+  }
 
   server.registerResource(
     'categories',
@@ -33,16 +36,21 @@ export function registerKashiTools(
       mimeType: 'application/json',
     },
     async (uri) => {
-      const categories = await repo.listCategories();
-      return {
-        contents: [
-          {
-            uri: uri.href,
-            mimeType: 'application/json',
-            text: JSON.stringify(categories, null, 2),
-          },
-        ],
-      };
+      try {
+        const categories = await repo.listCategories();
+        return {
+          contents: [
+            {
+              uri: uri.href,
+              mimeType: 'application/json',
+              text: JSON.stringify(categories, null, 2),
+            },
+          ],
+        };
+      } catch (error) {
+        console.error('[kashi-mcp] Resource "kashi://categories" failed:', error);
+        throw new Error('Failed to load categories.');
+      }
     }
   );
 }

@@ -32,7 +32,8 @@ Model Context Protocol ([MCP](https://modelcontextprotocol.io/)) server for **[K
   - **Local `stdio`** supporting an offline `--demo` synthetic dataset mode as well as local Supabase development auth (`KASHI_ACCESS_TOKEN` or `KASHI_EMAIL` + `KASHI_PASSWORD`).
 - **Two-Step Write Approval:** Mutating tools (`create_transaction`, `update_transactions`) never persist on the first call unless the caller explicitly passes `confirm: true` together with a stateless HMAC-SHA256 `confirmationToken` bound to the action, user ID, canonical payload, and 10-minute expiration.
 - **Domain Parity with Kashi:** Preserves Brazilian `America/Sao_Paulo` date/month boundaries, net spending (`expense - refund`, floored at `0`), `"Estorno - "` refund prefixing, `isIgnored` exclusion from aggregates/rankings/recurring detection, 4-tier auto-classification, merchant rule learning, and `rawNotification` privacy filtering.
-- **Read-Only Guard:** Pass `--read-only` or set `KASHI_MCP_READ_ONLY=true` to disable all write operations globally.
+- **Read-Only Guard:** Pass `--read-only` or set `KASHI_MCP_READ_ONLY=true` to omit write tools from `tools/list` and disable all write operations globally.
+- **Sanitized Error Boundaries:** Unexpected repository/database errors are logged server-side and returned as sanitized MCP `isError: true` responses without exposing internal database details.
 
 ---
 
@@ -81,7 +82,7 @@ Model Context Protocol ([MCP](https://modelcontextprotocol.io/)) server for **[K
 
 #### 1. `get_spending_summary`
 
-Consolidates expenses, net spending, income, balance, daily average, period-over-period pace, category budget usage (`ok` `< 80%`, `warning` `80%–100%`, `exceeded` `> 100%`, or `unbudgeted`), and top 5 merchants. Ignored transactions (`isIgnored: true`) are excluded from monetary calculations while still counted in `counts.ignored`.
+Consolidates expenses, net spending, income, balance, daily average, period-over-period pace, category budget usage (`ok` `< 80%`, `warning` `80%–100%`, `exceeded` `> 100%`, or `unbudgeted`), and top 5 merchants. Ignored transactions (`isIgnored: true`) are excluded from monetary calculations while still counted in `counts.ignored`. For in-progress periods, `pace` aligns the previous-period comparison to the same number of elapsed days (`comparisonWindow: "mtd"`, clamped to the previous month's length) while also returning `previousFullPeriodTotalSpent` (`comparisonWindow: "full_period"` for completed ranges).
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -141,7 +142,7 @@ Both write tools are blocked when `--read-only` / `KASHI_MCP_READ_ONLY=true` is 
 
 #### 5. `create_transaction`
 
-Creates a new expense, income, or refund. If `category` is omitted and `profile.autoClassify` is enabled, runs Kashi's 4-tier classifier (learned rules → built-in Portuguese/BR merchant keywords → category aliases → fallback). When `isRefund: true`, forces `type: 'income'` and normalizes the description with `"Estorno - "`. Uses a deterministic `externalId` (`mcp-<sha256_16>`) for idempotent deduplication.
+Creates a new expense, income, or refund. If `category` is omitted and `profile.autoClassify` is enabled, runs Kashi's 4-tier classifier (learned rules → built-in Portuguese/BR merchant keywords → category aliases → fallback). When `isRefund: true`, forces `type: 'income'` and normalizes the description with `"Estorno - "`. Uses a deterministic `externalId` (`mcp-<sha256_16>`) for idempotent deduplication, and checks for an existing match during the `confirm: false` preview step (`duplicateDetected`, `existingTransactionId`, and `idempotencyKey` guidance if an identical second purchase on the same day is intentional).
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -162,12 +163,12 @@ Creates a new expense, income, or refund. If `category` is omitted and `profile.
 
 #### 6. `update_transactions`
 
-Batch-updates `1` to `25` existing transactions, computes per-field `diffs`, clears `pendingCategoryConfirmation: false`, and optionally learns merchant classification rules (`upsertClassificationRule`) when `rememberRule: true` and `profile.autoClassify: true`.
+Batch-updates `1` to `25` existing transactions, computes per-field `diffs`, supports marking items as `reconciled`, updates `pendingCategoryConfirmation` only when `confirmCategory` is provided or `category` changes (preserving it on unrelated edits), and optionally learns merchant classification rules (`upsertClassificationRule`) when `rememberRule: true`, `profile.autoClassify: true`, and `confirmCategory !== false`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `transactionIds` | `string[]` (`1..25`, required) | — | IDs of transactions to update. |
-| `patch` | `object` (required) | — | At least one of: `category`, `description`, `amount`, `type`, `note`, `isRecurring`, `isIgnored`, `confirmCategory`. |
+| `patch` | `object` (required) | — | At least one of: `category`, `description`, `amount`, `type`, `note`, `isRecurring`, `isIgnored`, `reconciled`, `confirmCategory`. |
 | `rememberRule` | `boolean` | `true` | Learn a merchant rule from `extractMerchantKey` when updating/confirming categories. |
 | `confirm` | `boolean` | `false` | `false` computes diffs + HMAC token; `true` applies updates and saves learned rules. |
 | `confirmationToken` | `string` | — | HMAC token returned by the `confirm: false` preview step. |
@@ -225,7 +226,7 @@ Configure these environment variables in Vercel (and locally in `.env` when runn
 | `SUPABASE_URL` | Yes (`supabase`) | Supabase project URL (`https://<ref>.supabase.co`) |
 | `SUPABASE_ANON_KEY` | Yes (`supabase`) | Supabase public `anon` / `publishable` key |
 | `KASHI_MCP_CONFIRMATION_SECRET` | Yes (`supabase` on Vercel) | Secret key (`>= 16` chars; 64 hex chars recommended) used to sign 2-step approval HMAC tokens |
-| `KASHI_MCP_PUBLIC_URL` | No | Canonical public base URL; defaults to Vercel's `VERCEL_PROJECT_PRODUCTION_URL` / `VERCEL_URL` or request host headers |
+| `KASHI_MCP_PUBLIC_URL` | No | Canonical public base URL; `KASHI_MCP_PUBLIC_URL` / `VERCEL_PROJECT_PRODUCTION_URL` / `VERCEL_URL` take precedence over request `x-forwarded-host` / `host` headers (which are only used as local-dev fallback) |
 | `KASHI_MCP_READ_ONLY` | No | Set to `true` to block all write tools |
 | `KASHI_MCP_CORS_ORIGINS` | No | Comma-separated allowed origins or `*` (default `*`) |
 
@@ -339,5 +340,11 @@ npm run dev:http    # Run local HTTP server via tsx
 npm run typecheck   # Run tsc -p tsconfig.typecheck.json --noEmit
 npm test            # Run Vitest unit & integration suites
 npm run build       # Compile TypeScript to dist/
-npm run verify      # Run typecheck + test + build
+npm run verify      # Run typecheck + test + build (also enforced by GitHub Actions CI)
 ```
+
+---
+
+## License
+
+Licensed under the [MIT License](./LICENSE).
