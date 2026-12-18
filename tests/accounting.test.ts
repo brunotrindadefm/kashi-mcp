@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DemoRepository, DEFAULT_CATEGORIES } from '../src/data/demoRepo.js';
+import { DEMO_CATEGORIES, DemoRepository } from '../src/data/demoRepo.js';
 import {
   computeSpendingSummary,
   detectRecurringExpenses,
@@ -88,9 +88,12 @@ describe('domain/date', () => {
 });
 
 describe('domain/accounting', () => {
-  it('rounds currency cleanly without float drift', () => {
+  it('rounds currency cleanly without float drift including negative and zero values', () => {
     expect(roundCurrency(19.99 + 0.01)).toBe(20);
     expect(roundCurrency(1.005)).toBe(1.01);
+    expect(roundCurrency(-1.005)).toBe(-1.01);
+    expect(Object.is(roundCurrency(-0.001), 0)).toBe(true);
+    expect(Object.is(roundCurrency(-0), 0)).toBe(true);
   });
 
   it('computes spending summary preserving ignored, refund, budget, merchant, and pace invariants', () => {
@@ -163,13 +166,14 @@ describe('domain/accounting', () => {
 
     const prevTxs: Transaction[] = [
       makeTx({ id: 'prev-1', amount: 1000, date: '2026-02-10' }),
+      makeTx({ id: 'prev-out-of-range', amount: 7777, date: '2026-01-31' }),
       makeTx({ id: 'prev-ign', amount: 5000, date: '2026-02-12', isIgnored: true }),
     ];
 
     const now = new Date('2026-03-10T15:00:00.000Z');
     const summary = computeSpendingSummary(
       txs,
-      DEFAULT_CATEGORIES,
+      DEMO_CATEGORIES,
       { startDate: '2026-03-01', endDate: '2026-03-31' },
       prevTxs,
       now
@@ -232,7 +236,7 @@ describe('domain/accounting', () => {
     ];
     const summary = computeSpendingSummary(
       txs,
-      DEFAULT_CATEGORIES,
+      DEMO_CATEGORIES,
       { startDate: '2026-03-01', endDate: '2026-03-31' },
       [],
       new Date('2026-03-10T15:00:00.000Z')
@@ -303,13 +307,40 @@ describe('domain/accounting', () => {
       }),
     ];
 
-    const report = detectRecurringExpenses(txs, DEFAULT_CATEGORIES, 3);
+    const report = detectRecurringExpenses(
+      txs,
+      DEMO_CATEGORIES,
+      3,
+      new Date('2026-03-20T15:00:00.000Z')
+    );
     expect(report.monthsAnalyzed).toBe(3);
     expect(report.items.map((i) => i.merchantKey)).toEqual([
       'academia bluefit',
       'icloud',
     ]);
     expect(report.estimatedMonthlyTotal).toBe(roundCurrency(112.5 + 14.9));
+
+    // Future-dated transaction must not shift anchorYm past todayYm
+    const withFuture = [
+      ...txs,
+      makeTx({
+        id: 'future-1',
+        description: 'Plano Anual Futuro',
+        amount: 99,
+        isRecurring: true,
+        date: '2027-06-01',
+      }),
+    ];
+    const anchoredReport = detectRecurringExpenses(
+      withFuture,
+      DEMO_CATEGORIES,
+      3,
+      new Date('2026-03-20T15:00:00.000Z')
+    );
+    expect(anchoredReport.items.map((i) => i.merchantKey)).toEqual([
+      'academia bluefit',
+      'icloud',
+    ]);
   });
 
   it('filters, sorts, and cursor-paginates transactions properly', () => {
@@ -343,7 +374,7 @@ describe('domain/accounting', () => {
     ];
 
     // Default excludes ignored and rawNotification
-    const page1 = filterAndPaginateTransactions(txs, DEFAULT_CATEGORIES, {
+    const page1 = filterAndPaginateTransactions(txs, DEMO_CATEGORIES, {
       limit: 1,
     });
     expect(page1.totalCount).toBe(2);
@@ -351,7 +382,7 @@ describe('domain/accounting', () => {
     expect(page1.items[0].id).toBe('t3');
     expect(page1.items[0].rawNotification).toBeUndefined();
 
-    const page2 = filterAndPaginateTransactions(txs, DEFAULT_CATEGORIES, {
+    const page2 = filterAndPaginateTransactions(txs, DEMO_CATEGORIES, {
       limit: 1,
       cursor: page1.nextCursor ?? undefined,
       includeRawNotification: true,
@@ -362,21 +393,48 @@ describe('domain/accounting', () => {
     expect(page2.nextCursor).toBeNull();
 
     // Accent-insensitive search & category name filter
-    const searchRes = filterAndPaginateTransactions(txs, DEFAULT_CATEGORIES, {
+    const searchRes = filterAndPaginateTransactions(txs, DEMO_CATEGORIES, {
       search: 'pao',
       category: 'comida',
     });
     expect(searchRes.totalCount).toBe(1);
     expect(searchRes.items[0].id).toBe('t1');
 
-    // Queue filter
-    const pendingRes = filterAndPaginateTransactions(txs, DEFAULT_CATEGORIES, {
-      queue: 'pending_review',
+    // Queue filter excludes ignored transactions by default
+    const ignoredPendingTx = makeTx({
+      id: 't4-ignored-pending',
+      description: 'Fatura Pendente Ignorada',
+      isIgnored: true,
+      pendingCategoryConfirmation: true,
+      reconciled: false,
+      date: '2026-03-13',
     });
+    const pendingRes = filterAndPaginateTransactions(
+      [...txs, ignoredPendingTx],
+      DEMO_CATEGORIES,
+      { queue: 'pending_review' }
+    );
     expect(pendingRes.items.map((i) => i.id)).toEqual(['t3']);
 
+    const unreconciledRes = filterAndPaginateTransactions(
+      [...txs, ignoredPendingTx],
+      DEMO_CATEGORIES,
+      { queue: 'unreconciled' }
+    );
+    expect(unreconciledRes.items.map((i) => i.id)).toEqual(['t3']);
+
+    const pendingWithIgnored = filterAndPaginateTransactions(
+      [...txs, ignoredPendingTx],
+      DEMO_CATEGORIES,
+      { queue: 'pending_review', includeIgnored: true }
+    );
+    expect(pendingWithIgnored.items.map((i) => i.id)).toEqual([
+      't4-ignored-pending',
+      't3',
+    ]);
+
     // Explicit includeIgnored
-    const allRes = filterAndPaginateTransactions(txs, DEFAULT_CATEGORIES, {
+    const allRes = filterAndPaginateTransactions(txs, DEMO_CATEGORIES, {
       includeIgnored: true,
     });
     expect(allRes.totalCount).toBe(3);

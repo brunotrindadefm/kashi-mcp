@@ -1,6 +1,6 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DemoRepository } from '../src/data/demoRepo.js';
 import type {
   PaginatedTransactions,
@@ -440,5 +440,236 @@ describe('Kashi MCP tools integration', () => {
     expect(
       (await ctx.repo.listTransactions({ includeIgnored: true })).length
     ).toBe(initialCount);
+  });
+
+  it('update_transactions preserves pendingCategoryConfirmation unless category or confirmCategory=true is passed', async () => {
+    const ctx = await createConnectedClient();
+    cleanups.push(ctx.close);
+
+    const pendingRes = await ctx.client.callTool({
+      name: 'list_transactions',
+      arguments: { queue: 'pending_review', limit: 5 },
+    });
+    const pending = parseToolJson<PaginatedTransactions>(pendingRes);
+    const targetTx = pending.items[0];
+    expect(targetTx.pendingCategoryConfirmation).toBe(true);
+
+    // Updating note, isRecurring, or confirmCategory: false must NOT clear pendingCategoryConfirmation
+    for (const patch of [
+      { note: 'Revisar depois' },
+      { isRecurring: true },
+      { confirmCategory: false },
+    ]) {
+      const previewRes = await ctx.client.callTool({
+        name: 'update_transactions',
+        arguments: {
+          transactionIds: [targetTx.id],
+          patch,
+        },
+      });
+      expect(previewRes.isError).toBeFalsy();
+      const preview = parseToolJson<{
+        diffs: TransactionDiff[];
+        confirmationToken: string;
+      }>(previewRes);
+      expect(
+        preview.diffs[0].changes.some(
+          (c) => c.field === 'pendingCategoryConfirmation'
+        )
+      ).toBe(false);
+
+      const commitRes = await ctx.client.callTool({
+        name: 'update_transactions',
+        arguments: {
+          transactionIds: [targetTx.id],
+          patch,
+          confirm: true,
+          confirmationToken: preview.confirmationToken,
+        },
+      });
+      expect(commitRes.isError).toBeFalsy();
+      const [afterTx] = await ctx.repo.getTransactionsByIds([targetTx.id]);
+      expect(afterTx.pendingCategoryConfirmation).toBe(true);
+    }
+
+    // Passing confirmCategory: true clears pendingCategoryConfirmation
+    const confirmPreviewRes = await ctx.client.callTool({
+      name: 'update_transactions',
+      arguments: {
+        transactionIds: [targetTx.id],
+        patch: { confirmCategory: true },
+      },
+    });
+    const confirmPreview = parseToolJson<{
+      diffs: TransactionDiff[];
+      confirmationToken: string;
+    }>(confirmPreviewRes);
+    expect(
+      confirmPreview.diffs[0].changes.some(
+        (c) =>
+          c.field === 'pendingCategoryConfirmation' &&
+          c.before === true &&
+          c.after === false
+      )
+    ).toBe(true);
+
+    const confirmCommitRes = await ctx.client.callTool({
+      name: 'update_transactions',
+      arguments: {
+        transactionIds: [targetTx.id],
+        patch: { confirmCategory: true },
+        confirm: true,
+        confirmationToken: confirmPreview.confirmationToken,
+      },
+    });
+    expect(confirmCommitRes.isError).toBeFalsy();
+    const [confirmedTx] = await ctx.repo.getTransactionsByIds([targetTx.id]);
+    expect(confirmedTx.pendingCategoryConfirmation).toBe(false);
+  });
+
+  it('update_transactions rejects rounded amount <= 0, type=expense on refunds, clears notes, and reports partial failures', async () => {
+    const ctx = await createConnectedClient();
+    cleanups.push(ctx.close);
+
+    const allTxs = await ctx.repo.listTransactions({ includeIgnored: true });
+    const refundTx = allTxs.find((tx) => tx.isRefund)!;
+    const notedTx = allTxs.find((tx) => Boolean(tx.note))!;
+    const normalTx = allTxs.find((tx) => !tx.isRefund && tx.id !== notedTx.id)!;
+
+    const zeroAmountRes = await ctx.client.callTool({
+      name: 'update_transactions',
+      arguments: {
+        transactionIds: [normalTx.id],
+        patch: { amount: 0.001 },
+      },
+    });
+    expect(zeroAmountRes.isError).toBe(true);
+
+    const refundTypeRes = await ctx.client.callTool({
+      name: 'update_transactions',
+      arguments: {
+        transactionIds: [refundTx.id],
+        patch: { type: 'expense' },
+      },
+    });
+    expect(refundTypeRes.isError).toBe(true);
+
+    // Clearing note with empty string removes note
+    const clearPreviewRes = await ctx.client.callTool({
+      name: 'update_transactions',
+      arguments: {
+        transactionIds: [notedTx.id],
+        patch: { note: '   ' },
+      },
+    });
+    const clearPreview = parseToolJson<{
+      diffs: TransactionDiff[];
+      confirmationToken: string;
+    }>(clearPreviewRes);
+    expect(clearPreview.diffs[0].changes).toContainEqual({
+      field: 'note',
+      before: notedTx.note,
+      after: null,
+    });
+    const clearCommitRes = await ctx.client.callTool({
+      name: 'update_transactions',
+      arguments: {
+        transactionIds: [notedTx.id],
+        patch: { note: '   ' },
+        confirm: true,
+        confirmationToken: clearPreview.confirmationToken,
+      },
+    });
+    expect(clearCommitRes.isError).toBeFalsy();
+    const [clearedTx] = await ctx.repo.getTransactionsByIds([notedTx.id]);
+    expect(clearedTx.note).toBeUndefined();
+
+    // Batch partial failure via Promise.allSettled
+    const batchPreviewRes = await ctx.client.callTool({
+      name: 'update_transactions',
+      arguments: {
+        transactionIds: [normalTx.id, notedTx.id],
+        patch: { note: 'Lote parcial' },
+      },
+    });
+    const batchPreview = parseToolJson<{ confirmationToken: string }>(
+      batchPreviewRes
+    );
+
+    const origUpdate = ctx.repo.updateTransaction.bind(ctx.repo);
+    vi.spyOn(ctx.repo, 'updateTransaction').mockImplementation(
+      async (id, patch) => {
+        if (id === notedTx.id) {
+          throw new Error('Simulated failure');
+        }
+        return origUpdate(id, patch);
+      }
+    );
+
+    const partialRes = await ctx.client.callTool({
+      name: 'update_transactions',
+      arguments: {
+        transactionIds: [normalTx.id, notedTx.id],
+        patch: { note: 'Lote parcial' },
+        confirm: true,
+        confirmationToken: batchPreview.confirmationToken,
+      },
+    });
+    expect(partialRes.isError).toBeFalsy();
+    const partialData = parseToolJson<{
+      status: string;
+      updatedCount: number;
+      updatedIds: string[];
+      failed?: Array<{ id: string; error: string }>;
+    }>(partialRes);
+    expect(partialData.status).toBe('partial');
+    expect(partialData.updatedCount).toBe(1);
+    expect(partialData.updatedIds).toEqual([normalTx.id]);
+    expect(partialData.failed).toEqual([
+      { id: notedTx.id, error: 'Simulated failure' },
+    ]);
+  });
+
+  it('rejects 0000-01 in get_spending_summary, includes note in create_transaction externalId, and skips profile/rules when category is provided', async () => {
+    const ctx = await createConnectedClient();
+    cleanups.push(ctx.close);
+
+    const invalidMonthRes = await ctx.client.callTool({
+      name: 'get_spending_summary',
+      arguments: { month: '0000-01' },
+    });
+    expect(invalidMonthRes.isError).toBe(true);
+
+    const profileSpy = vi.spyOn(ctx.repo, 'getProfile');
+    const rulesSpy = vi.spyOn(ctx.repo, 'listRules');
+
+    const p1Res = await ctx.client.callTool({
+      name: 'create_transaction',
+      arguments: {
+        description: 'Café',
+        amount: 15,
+        type: 'expense',
+        category: 'Comida',
+        date: '2026-04-10',
+        note: 'Manhã',
+      },
+    });
+    const p2Res = await ctx.client.callTool({
+      name: 'create_transaction',
+      arguments: {
+        description: 'Café',
+        amount: 15,
+        type: 'expense',
+        category: 'Comida',
+        date: '2026-04-10',
+        note: 'Tarde',
+      },
+    });
+    expect(profileSpy).not.toHaveBeenCalled();
+    expect(rulesSpy).not.toHaveBeenCalled();
+
+    const p1 = parseToolJson<{ preview: { externalId: string } }>(p1Res);
+    const p2 = parseToolJson<{ preview: { externalId: string } }>(p2Res);
+    expect(p1.preview.externalId).not.toBe(p2.preview.externalId);
   });
 });
