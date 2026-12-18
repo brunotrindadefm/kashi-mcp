@@ -1,30 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { KashiRepository } from '../data/repository.js';
-import { normalizeText } from '../domain/classifier.js';
-import type { Category } from '../domain/types.js';
-import { withToolErrorBoundary } from './errors.js';
-
-export function findCategoryByIdOrName(
-  input: string,
-  categories: Category[]
-): Category | undefined {
-  const trimmed = input.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-
-  const exactId = categories.find((cat) => cat.id === trimmed);
-  if (exactId) {
-    return exactId;
-  }
-
-  const normalized = normalizeText(trimmed);
-  return (
-    categories.find((cat) => normalizeText(cat.id) === normalized) ??
-    categories.find((cat) => normalizeText(cat.name) === normalized)
-  );
-}
+import { jsonToolResult, withToolErrorBoundary } from './helpers.js';
 
 export function registerListCategoriesTool(
   server: McpServer,
@@ -60,17 +37,10 @@ export function registerListCategoriesTool(
           args.type ? ` (tipo: ${args.type})` : ''
         }.`;
 
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `${summary}\n\n${JSON.stringify({
-                total: categories.length,
-                categories,
-              })}`,
-            },
-          ],
-        };
+        return jsonToolResult(summary, {
+          total: categories.length,
+          categories,
+        });
       })
   );
 }

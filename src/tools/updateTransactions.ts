@@ -5,6 +5,7 @@ import { roundCurrency } from '../domain/accounting.js';
 import { extractMerchantKey } from '../domain/classifier.js';
 import type {
   Category,
+  ClassificationRule,
   Transaction,
   TransactionDiff,
   TransactionFieldChange,
@@ -13,9 +14,14 @@ import {
   createConfirmationToken,
   verifyConfirmationToken,
 } from '../security/confirmation.js';
-import type { WriteToolOptions } from './createTransaction.js';
-import { toolErrorResult, withToolErrorBoundary } from './errors.js';
-import { findCategoryByIdOrName } from './listCategories.js';
+import {
+  errorResult,
+  findCategoryByIdOrName,
+  formatMissingCategoryError,
+  jsonToolResult,
+  withToolErrorBoundary,
+  type WriteToolOptions,
+} from './helpers.js';
 
 export function registerUpdateTransactionsTool(
   server: McpServer,
@@ -108,8 +114,16 @@ export function registerUpdateTransactionsTool(
     async (args) =>
       withToolErrorBoundary('update_transactions', async () => {
         if (options.readOnly) {
-          return toolErrorResult(
+          return errorResult(
             'Servidor em modo somente leitura (read-only). Atualização de transações está desabilitada.'
+          );
+        }
+        if (
+          !options.confirmationSecret ||
+          options.confirmationSecret.trim().length < 16
+        ) {
+          return errorResult(
+            'Servidor sem segredo de confirmação válido configurado.'
           );
         }
 
@@ -117,24 +131,50 @@ export function registerUpdateTransactionsTool(
           (val) => val !== undefined
         );
         if (!hasPatchField) {
-          return toolErrorResult(
+          return errorResult(
             'Informe ao menos um campo em "patch" para atualizar.'
           );
         }
+
+        const normalizedAmount =
+          args.patch.amount !== undefined
+            ? roundCurrency(args.patch.amount)
+            : undefined;
+        if (normalizedAmount !== undefined && normalizedAmount <= 0) {
+          return errorResult(
+            'Valor deve ser maior que zero após arredondamento.'
+          );
+        }
+
+        const rememberRule = Boolean(args.rememberRule);
+        const needsProfile =
+          rememberRule &&
+          args.patch.confirmCategory !== false &&
+          (args.patch.category !== undefined ||
+            args.patch.confirmCategory === true);
 
         const uniqueIds = Array.from(new Set(args.transactionIds));
         const [transactions, categories, profile] = await Promise.all([
           repo.getTransactionsByIds(uniqueIds),
           repo.listCategories(),
-          repo.getProfile(),
+          needsProfile ? repo.getProfile() : Promise.resolve(null),
         ]);
 
         const txById = new Map(transactions.map((tx) => [tx.id, tx]));
         const missingIds = uniqueIds.filter((id) => !txById.has(id));
         if (missingIds.length > 0) {
-          return toolErrorResult(
+          return errorResult(
             `Transação(ões) não encontrada(s): ${missingIds.join(', ')}`
           );
+        }
+
+        if (args.patch.type === 'expense') {
+          const refundIds = uniqueIds.filter((id) => txById.get(id)?.isRefund);
+          if (refundIds.length > 0) {
+            return errorResult(
+              `Não é permitido alterar o tipo de estornos para "expense": ${refundIds.join(', ')}`
+            );
+          }
         }
 
         let resolvedCategory: Category | undefined;
@@ -144,11 +184,8 @@ export function registerUpdateTransactionsTool(
             categories
           );
           if (!resolvedCategory) {
-            const validNames = categories
-              .map((c) => `${c.name} (${c.id})`)
-              .join(', ');
-            return toolErrorResult(
-              `Categoria "${args.patch.category}" não encontrada. Categorias disponíveis: ${validNames}`
+            return errorResult(
+              formatMissingCategoryError(args.patch.category, categories)
             );
           }
         }
@@ -157,10 +194,7 @@ export function registerUpdateTransactionsTool(
         const normalizedPatch = {
           categoryId: resolvedCategory?.id,
           description: args.patch.description?.trim(),
-          amount:
-            args.patch.amount !== undefined
-              ? roundCurrency(args.patch.amount)
-              : undefined,
+          amount: normalizedAmount,
           type: args.patch.type,
           note:
             args.patch.note !== undefined ? args.patch.note.trim() : undefined,
@@ -179,10 +213,9 @@ export function registerUpdateTransactionsTool(
                 ? false
                 : undefined;
 
-        const rememberRule = Boolean(args.rememberRule);
         const shouldLearnRule =
           rememberRule &&
-          profile.autoClassify &&
+          Boolean(profile?.autoClassify) &&
           normalizedPatch.confirmCategory !== false &&
           (resolvedCategory !== undefined ||
             normalizedPatch.confirmCategory === true);
@@ -241,7 +274,7 @@ export function registerUpdateTransactionsTool(
             changes.push({
               field: 'note',
               before: tx.note ?? null,
-              after: normalizedPatch.note,
+              after: normalizedPatch.note || null,
             });
           }
           if (
@@ -346,20 +379,14 @@ export function registerUpdateTransactionsTool(
               'Peça aprovação explícita ao usuário mostrando as alterações propostas e só depois chame update_transactions novamente com confirm=true, os mesmos dados e confirmationToken.',
           };
 
-          return {
-            content: [
-              {
-                type: 'text',
-                text: `Aprovação necessária para atualizar ${diffs.length} transação(ões).\n\n${JSON.stringify(
-                  response
-                )}`,
-              },
-            ],
-          };
+          return jsonToolResult(
+            `Aprovação necessária para atualizar ${diffs.length} transação(ões).`,
+            response
+          );
         }
 
         if (!args.confirmationToken) {
-          return toolErrorResult(
+          return errorResult(
             'confirmationToken é obrigatório quando confirm=true. Chame primeiro com confirm=false para obter o token.'
           );
         }
@@ -373,7 +400,7 @@ export function registerUpdateTransactionsTool(
         );
 
         if (!verification.ok) {
-          return toolErrorResult(
+          return errorResult(
             `Token de confirmação inválido ou expirado (${verification.reason}). Gere uma nova prévia com confirm=false.`
           );
         }
@@ -408,13 +435,33 @@ export function registerUpdateTransactionsTool(
           txPatch.reconciled = normalizedPatch.reconciled;
         }
 
-        const updatedTransactions = await Promise.all(
+        const updateResults = await Promise.allSettled(
           uniqueIds.map((id) => repo.updateTransaction(id, txPatch))
         );
 
+        const updatedTransactions: Transaction[] = [];
+        const failed: Array<{ id: string; error: string }> = [];
+        const succeededIds = new Set<string>();
+
+        updateResults.forEach((result, idx) => {
+          const id = uniqueIds[idx];
+          if (result.status === 'fulfilled') {
+            updatedTransactions.push(result.value);
+            succeededIds.add(id);
+          } else {
+            failed.push({
+              id,
+              error:
+                result.reason instanceof Error
+                  ? result.reason.message
+                  : 'Erro ao atualizar transação.',
+            });
+          }
+        });
+
         const rulesByKeyword = new Map<string, string>();
         for (const diff of diffs) {
-          if (diff.ruleToLearn) {
+          if (diff.ruleToLearn && succeededIds.has(diff.transactionId)) {
             rulesByKeyword.set(
               diff.ruleToLearn.keyword,
               diff.ruleToLearn.categoryId
@@ -422,30 +469,60 @@ export function registerUpdateTransactionsTool(
           }
         }
 
-        const rulesLearned = await Promise.all(
-          Array.from(rulesByKeyword.entries()).map(([keyword, categoryId]) =>
+        const ruleEntries = Array.from(rulesByKeyword.entries());
+        const ruleResults = await Promise.allSettled(
+          ruleEntries.map(([keyword, categoryId]) =>
             repo.upsertClassificationRule(keyword, categoryId)
           )
         );
 
+        const rulesLearned: ClassificationRule[] = [];
+        const ruleErrors: Array<{ keyword: string; error: string }> = [];
+        ruleResults.forEach((result, idx) => {
+          const [keyword] = ruleEntries[idx];
+          if (result.status === 'fulfilled') {
+            rulesLearned.push(result.value);
+          } else {
+            ruleErrors.push({
+              keyword,
+              error:
+                result.reason instanceof Error
+                  ? result.reason.message
+                  : 'Erro ao salvar regra.',
+            });
+          }
+        });
+
+        const updatedIds = updatedTransactions.map((tx) => tx.id);
+        const status =
+          updatedTransactions.length === 0 && failed.length > 0
+            ? 'failed'
+            : failed.length > 0 || ruleErrors.length > 0
+              ? 'partial'
+              : 'updated';
+
         const response = {
-          status: 'updated',
+          status,
           updatedCount: updatedTransactions.length,
+          updatedIds,
           rulesLearned,
+          ...(failed.length > 0 ? { failed } : {}),
+          ...(ruleErrors.length > 0 ? { ruleErrors } : {}),
         };
 
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `${updatedTransactions.length} transação(ões) atualizada(s)${
-                rulesLearned.length > 0
-                  ? ` e ${rulesLearned.length} regra(s) aprendida(s)`
-                  : ''
-              }.\n\n${JSON.stringify(response)}`,
-            },
-          ],
-        };
+        const summary = `${updatedTransactions.length} transação(ões) atualizada(s)${
+          rulesLearned.length > 0
+            ? ` e ${rulesLearned.length} regra(s) aprendida(s)`
+            : ''
+        }${failed.length > 0 ? `; ${failed.length} falha(s)` : ''}${
+          ruleErrors.length > 0 ? `; ${ruleErrors.length} erro(s) em regra` : ''
+        }.`;
+
+        if (updatedTransactions.length === 0 && failed.length > 0) {
+          return errorResult(`${summary}\n\n${JSON.stringify(response)}`);
+        }
+
+        return jsonToolResult(summary, response);
       })
   );
 }

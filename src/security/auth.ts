@@ -2,11 +2,11 @@ import { createClient } from '@supabase/supabase-js';
 
 function normalizeOrigin(urlStr: string): string {
   const trimmed = urlStr.trim().replace(/\/+$/, '');
-  try {
-    return new URL(trimmed).origin;
-  } catch {
-    return trimmed;
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported URL protocol "${parsed.protocol}" in origin.`);
   }
+  return parsed.origin;
 }
 
 function sanitizeHeaderParam(value: string): string {
@@ -46,7 +46,7 @@ export function buildWwwAuthenticateHeader(
   error?: string,
   errorDescription?: string
 ): string {
-  const origin = normalizeOrigin(publicBaseUrl);
+  const origin = sanitizeHeaderParam(normalizeOrigin(publicBaseUrl));
   const parts = [
     `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
   ];
@@ -70,7 +70,7 @@ export function buildWwwAuthenticateHeader(
 
 /**
  * Validates an incoming Authorization Bearer token against Supabase Auth using
- * the public anon key (never SUPABASE_SERVICE_ROLE_KEY).
+ * the public anon key (never a service-role key).
  */
 export async function verifySupabaseBearerToken(
   authHeader: string | undefined,
@@ -114,19 +114,53 @@ export async function verifySupabaseBearerToken(
     },
   });
 
-  const { data, error } = await client.auth.getUser(accessToken);
-  if (error || !data?.user?.id) {
+  try {
+    const { data, error } = await client.auth.getUser(accessToken);
+    if (error) {
+      console.error('[kashi-mcp] Supabase token verification failed:', {
+        name: error.name,
+        message: error.message,
+        status: error.status,
+        code: error.code,
+      });
+      const isUpstreamUnavailable =
+        error.name === 'AuthRetryableFetchError' ||
+        error.status === 0 ||
+        (typeof error.status === 'number' && error.status >= 500);
+      if (isUpstreamUnavailable) {
+        return {
+          ok: false,
+          error: 'server_error',
+          description: 'Authentication service temporarily unavailable.',
+        };
+      }
+      return {
+        ok: false,
+        error: 'invalid_token',
+        description: 'Invalid or expired Supabase access token.',
+      };
+    }
+
+    if (!data?.user?.id) {
+      return {
+        ok: false,
+        error: 'invalid_token',
+        description: 'Invalid or expired Supabase access token.',
+      };
+    }
+
+    return {
+      ok: true,
+      accessToken,
+      userId: data.user.id,
+      email: data.user.email ?? undefined,
+    };
+  } catch (error) {
+    console.error('[kashi-mcp] Unexpected error calling Supabase auth.getUser:', error);
     return {
       ok: false,
-      error: 'invalid_token',
-      description: error?.message || 'Invalid or expired Supabase access token.',
+      error: 'server_error',
+      description: 'Authentication service temporarily unavailable.',
     };
   }
-
-  return {
-    ok: true,
-    accessToken,
-    userId: data.user.id,
-    email: data.user.email ?? undefined,
-  };
 }

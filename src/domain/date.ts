@@ -90,9 +90,9 @@ export function isValidIsoDate(value: string): boolean {
 }
 
 /**
- * Validates a YYYY-MM month string and returns its inclusive startDate and endDate.
+ * Returns the number of calendar days in a YYYY-MM month.
  */
-export function getMonthRange(month: string): { startDate: string; endDate: string } {
+export function getDaysInMonth(month: string): number {
   if (!/^\d{4}-\d{2}$/.test(month)) {
     throw new Error(`Invalid month format "${month}". Expected YYYY-MM.`);
   }
@@ -102,7 +102,14 @@ export function getMonthRange(month: string): { startDate: string; endDate: stri
   }
   const dt = new Date(0);
   dt.setUTCFullYear(year, monthNum, 0);
-  const lastDay = dt.getUTCDate();
+  return dt.getUTCDate();
+}
+
+/**
+ * Validates a YYYY-MM month string and returns its inclusive startDate and endDate.
+ */
+export function getMonthRange(month: string): { startDate: string; endDate: string } {
+  const lastDay = getDaysInMonth(month);
   return {
     startDate: `${month}-01`,
     endDate: `${month}-${pad2(lastDay)}`,

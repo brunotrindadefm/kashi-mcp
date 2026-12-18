@@ -9,16 +9,15 @@ import {
   getPreviousPeriodRange,
   isValidIsoDate,
 } from '../domain/date.js';
-import { toolErrorResult, withToolErrorBoundary } from './errors.js';
+import {
+  errorResult,
+  formatBrl,
+  jsonToolResult,
+  TRUNCATION_WARNING,
+  withToolErrorBoundary,
+} from './helpers.js';
 
-const MONTH_PATTERN = /^\d{4}-(0[1-9]|1[0-2])$/;
-
-function formatBrl(value: number): string {
-  return value.toLocaleString('pt-BR', {
-    style: 'currency',
-    currency: 'BRL',
-  });
-}
+const MONTH_PATTERN = /^(?!0000)\d{4}-(0[1-9]|1[0-2])$/;
 
 export function registerGetSpendingSummaryTool(
   server: McpServer,
@@ -60,7 +59,7 @@ export function registerGetSpendingSummaryTool(
     async (args) =>
       withToolErrorBoundary('get_spending_summary', async () => {
         if (args.month && (args.startDate || args.endDate)) {
-          return toolErrorResult(
+          return errorResult(
             'Informe apenas "month" (YYYY-MM) OU o par "startDate" e "endDate" (YYYY-MM-DD), não ambos.'
           );
         }
@@ -68,24 +67,24 @@ export function registerGetSpendingSummaryTool(
         let period: { startDate: string; endDate: string };
         if (args.month !== undefined) {
           if (!MONTH_PATTERN.test(args.month)) {
-            return toolErrorResult(
+            return errorResult(
               'Parâmetro "month" inválido. Use o formato YYYY-MM (ex: 2026-04).'
             );
           }
           period = getMonthRange(args.month);
         } else if (args.startDate !== undefined || args.endDate !== undefined) {
           if (!args.startDate || !args.endDate) {
-            return toolErrorResult(
+            return errorResult(
               'Informe tanto "startDate" quanto "endDate" no formato YYYY-MM-DD.'
             );
           }
           if (!isValidIsoDate(args.startDate) || !isValidIsoDate(args.endDate)) {
-            return toolErrorResult(
+            return errorResult(
               'Data inválida em "startDate" ou "endDate". Use o formato YYYY-MM-DD válido.'
             );
           }
           if (args.startDate > args.endDate) {
-            return toolErrorResult(
+            return errorResult(
               '"startDate" deve ser anterior ou igual a "endDate".'
             );
           }
@@ -104,16 +103,15 @@ export function registerGetSpendingSummaryTool(
           repo.listTransactions({
             startDate: period.startDate,
             endDate: period.endDate,
-            sourceApp: args.sourceApp,
             includeIgnored: true,
           }),
           repo.listTransactions({
             startDate: prevPeriod.startDate,
             endDate: prevPeriod.endDate,
-            sourceApp: args.sourceApp,
             includeIgnored: true,
           }),
         ]);
+        const truncated = repo.wasLastListTruncated?.() === true;
 
         const sourceFilter = args.sourceApp
           ? normalizeText(args.sourceApp)
@@ -138,16 +136,14 @@ export function registerGetSpendingSummaryTool(
           args.sourceApp ? ` [${args.sourceApp}]` : ''
         }: Gastos ${formatBrl(summary.totals.totalSpent)} | Receitas ${formatBrl(
           summary.totals.totalIncome
-        )} | Saldo ${formatBrl(summary.totals.balance)}.`;
+        )} | Saldo ${formatBrl(summary.totals.balance)}.${
+          truncated ? ` Aviso: ${TRUNCATION_WARNING}` : ''
+        }`;
 
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `${summaryLine}\n\n${JSON.stringify(summary)}`,
-            },
-          ],
-        };
+        return jsonToolResult(
+          summaryLine,
+          truncated ? { ...summary, warning: TRUNCATION_WARNING } : summary
+        );
       })
   );
 }

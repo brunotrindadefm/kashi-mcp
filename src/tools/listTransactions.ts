@@ -3,7 +3,12 @@ import { z } from 'zod';
 import type { KashiRepository } from '../data/repository.js';
 import { filterAndPaginateTransactions } from '../domain/accounting.js';
 import { isValidIsoDate } from '../domain/date.js';
-import { toolErrorResult, withToolErrorBoundary } from './errors.js';
+import {
+  errorResult,
+  jsonToolResult,
+  TRUNCATION_WARNING,
+  withToolErrorBoundary,
+} from './helpers.js';
 
 export function registerListTransactionsTool(
   server: McpServer,
@@ -90,12 +95,12 @@ export function registerListTransactionsTool(
     async (args) =>
       withToolErrorBoundary('list_transactions', async () => {
         if (args.startDate !== undefined && !isValidIsoDate(args.startDate)) {
-          return toolErrorResult(
+          return errorResult(
             'Parâmetro "startDate" inválido. Use o formato YYYY-MM-DD.'
           );
         }
         if (args.endDate !== undefined && !isValidIsoDate(args.endDate)) {
-          return toolErrorResult(
+          return errorResult(
             'Parâmetro "endDate" inválido. Use o formato YYYY-MM-DD.'
           );
         }
@@ -104,7 +109,7 @@ export function registerListTransactionsTool(
           args.endDate !== undefined &&
           args.startDate > args.endDate
         ) {
-          return toolErrorResult(
+          return errorResult(
             '"startDate" deve ser anterior ou igual a "endDate".'
           );
         }
@@ -113,15 +118,12 @@ export function registerListTransactionsTool(
           args.maxAmount !== undefined &&
           args.minAmount > args.maxAmount
         ) {
-          return toolErrorResult(
+          return errorResult(
             '"minAmount" deve ser menor ou igual a "maxAmount".'
           );
         }
 
-        const effectiveIncludeIgnored =
-          args.includeIgnored ??
-          (args.queue === 'pending_review' || args.queue === 'unreconciled');
-
+        const includeIgnored = args.includeIgnored ?? false;
         const [categories, transactions] = await Promise.all([
           repo.listCategories(),
           repo.listTransactions({
@@ -131,9 +133,10 @@ export function registerListTransactionsTool(
             source: args.source,
             minAmount: args.minAmount,
             maxAmount: args.maxAmount,
-            includeIgnored: effectiveIncludeIgnored,
+            includeIgnored,
           }),
         ]);
+        const truncated = repo.wasLastListTruncated?.() === true;
 
         let page;
         try {
@@ -146,7 +149,7 @@ export function registerListTransactionsTool(
             source: args.source,
             sourceApp: args.sourceApp,
             queue: args.queue,
-            includeIgnored: args.includeIgnored,
+            includeIgnored,
             minAmount: args.minAmount,
             maxAmount: args.maxAmount,
             limit: args.limit,
@@ -154,7 +157,7 @@ export function registerListTransactionsTool(
             includeRawNotification: args.includeRawNotification,
           });
         } catch (error) {
-          return toolErrorResult(
+          return errorResult(
             error instanceof Error
               ? error.message
               : 'Parâmetros de listagem inválidos.'
@@ -163,16 +166,12 @@ export function registerListTransactionsTool(
 
         const summary = `${page.items.length} de ${page.totalCount} transação(ões) listada(s)${
           page.hasMore ? ' (há mais páginas)' : ''
-        }.`;
+        }.${truncated ? ` Aviso: ${TRUNCATION_WARNING}` : ''}`;
 
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `${summary}\n\n${JSON.stringify(page)}`,
-            },
-          ],
-        };
+        return jsonToolResult(
+          summary,
+          truncated ? { ...page, warning: TRUNCATION_WARNING } : page
+        );
       })
   );
 }

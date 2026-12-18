@@ -14,13 +14,14 @@ import {
   createConfirmationToken,
   verifyConfirmationToken,
 } from '../security/confirmation.js';
-import { toolErrorResult, withToolErrorBoundary } from './errors.js';
-import { findCategoryByIdOrName } from './listCategories.js';
-
-export interface WriteToolOptions {
-  readOnly?: boolean;
-  confirmationSecret: string;
-}
+import {
+  errorResult,
+  findCategoryByIdOrName,
+  formatMissingCategoryError,
+  jsonToolResult,
+  withToolErrorBoundary,
+  type WriteToolOptions,
+} from './helpers.js';
 
 function pickFallbackCategory(
   type: TransactionType,
@@ -136,14 +137,22 @@ export function registerCreateTransactionTool(
     async (args) =>
       withToolErrorBoundary('create_transaction', async () => {
         if (options.readOnly) {
-          return toolErrorResult(
+          return errorResult(
             'Servidor em modo somente leitura (read-only). Criação de transações está desabilitada.'
+          );
+        }
+        if (
+          !options.confirmationSecret ||
+          options.confirmationSecret.trim().length < 16
+        ) {
+          return errorResult(
+            'Servidor sem segredo de confirmação válido configurado.'
           );
         }
 
         const txDate = args.date ?? getTodayInSaoPaulo();
         if (!isValidIsoDate(txDate)) {
-          return toolErrorResult(
+          return errorResult(
             'Data inválida. Informe "date" no formato YYYY-MM-DD válido.'
           );
         }
@@ -156,7 +165,7 @@ export function registerCreateTransactionTool(
         );
         const amount = roundCurrency(args.amount);
         if (amount <= 0) {
-          return toolErrorResult(
+          return errorResult(
             'Valor deve ser maior que zero após arredondamento.'
           );
         }
@@ -165,39 +174,40 @@ export function registerCreateTransactionTool(
         const note = args.note?.trim() || undefined;
         const isRecurring = Boolean(args.isRecurring);
 
-        const [profile, categories, rules] = await Promise.all([
-          repo.getProfile(),
-          repo.listCategories(),
-          repo.listRules(),
-        ]);
-
+        let categories: Category[];
         let resolvedCategory: Category | undefined;
         if (args.category !== undefined) {
+          categories = await repo.listCategories();
           resolvedCategory = findCategoryByIdOrName(args.category, categories);
           if (!resolvedCategory) {
-            const validNames = categories
-              .map((c) => `${c.name} (${c.id})`)
-              .join(', ');
-            return toolErrorResult(
-              `Categoria "${args.category}" não encontrada. Categorias disponíveis: ${validNames}`
+            return errorResult(
+              formatMissingCategoryError(args.category, categories)
             );
           }
-        } else if (profile.autoClassify) {
-          const match = classifyTransaction(
-            description,
-            effectiveType,
-            categories,
-            rules
-          );
-          resolvedCategory =
-            categories.find((c) => c.id === match.categoryId) ??
-            pickFallbackCategory(effectiveType, categories);
         } else {
-          resolvedCategory = pickFallbackCategory(effectiveType, categories);
+          const [profile, loadedCategories, rules] = await Promise.all([
+            repo.getProfile(),
+            repo.listCategories(),
+            repo.listRules(),
+          ]);
+          categories = loadedCategories;
+          if (profile.autoClassify) {
+            const match = classifyTransaction(
+              description,
+              effectiveType,
+              categories,
+              rules
+            );
+            resolvedCategory =
+              categories.find((c) => c.id === match.categoryId) ??
+              pickFallbackCategory(effectiveType, categories);
+          } else {
+            resolvedCategory = pickFallbackCategory(effectiveType, categories);
+          }
         }
 
         if (!resolvedCategory) {
-          return toolErrorResult(
+          return errorResult(
             'Nenhuma categoria disponível para associar à transação.'
           );
         }
@@ -211,6 +221,7 @@ export function registerCreateTransactionTool(
               categoryId: resolvedCategory.id,
               date: txDate,
               sourceApp,
+              note: note ?? '',
               isRefund,
             });
         const externalId = `mcp-${crypto
@@ -277,22 +288,16 @@ export function registerCreateTransactionTool(
             ? ` Aviso: transação duplicada detectada (${existingDuplicate.id}); use um idempotencyKey único se desejar criar um novo lançamento.`
             : '';
 
-          return {
-            content: [
-              {
-                type: 'text',
-                text: `Aprovação necessária para criar transação: ${description} (${amount.toFixed(
-                  2
-                )} BRL, ${resolvedCategory.name}, ${txDate}).${duplicateNotice}\n\n${JSON.stringify(
-                  response
-                )}`,
-              },
-            ],
-          };
+          return jsonToolResult(
+            `Aprovação necessária para criar transação: ${description} (${amount.toFixed(
+              2
+            )} BRL, ${resolvedCategory.name}, ${txDate}).${duplicateNotice}`,
+            response
+          );
         }
 
         if (!args.confirmationToken) {
-          return toolErrorResult(
+          return errorResult(
             'confirmationToken é obrigatório quando confirm=true. Chame primeiro com confirm=false para obter o token.'
           );
         }
@@ -306,7 +311,7 @@ export function registerCreateTransactionTool(
         );
 
         if (!verification.ok) {
-          return toolErrorResult(
+          return errorResult(
             `Token de confirmação inválido ou expirado (${verification.reason}). Gere uma nova prévia com confirm=false.`
           );
         }
@@ -337,20 +342,14 @@ export function registerCreateTransactionTool(
           transaction,
         };
 
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `${
-                deduplicated
-                  ? 'Transação já existente retornada (idempotente)'
-                  : 'Transação criada com sucesso'
-              }: ${transaction.description} (${transaction.id}).\n\n${JSON.stringify(
-                response
-              )}`,
-            },
-          ],
-        };
+        return jsonToolResult(
+          `${
+            deduplicated
+              ? 'Transação já existente retornada (idempotente)'
+              : 'Transação criada com sucesso'
+          }: ${transaction.description} (${transaction.id}).`,
+          response
+        );
       })
   );
 }

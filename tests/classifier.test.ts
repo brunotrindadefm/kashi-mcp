@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_CATEGORIES } from '../src/data/demoRepo.js';
+import { DEFAULT_CATEGORIES } from '../src/domain/defaultCategories.js';
 import {
   classifyTransaction,
   extractMerchantKey,
@@ -25,6 +25,8 @@ describe('domain/classifier', () => {
     expect(extractMerchantKey('Compra Cartao Supernosso Savassi Parcela 02/06')).toBe(
       'supernosso savassi'
     );
+    expect(extractMerchantKey('Padaria Central 15/03')).toBe('padaria central');
+    expect(extractMerchantKey('Droga Raia Filial 12')).toBe('droga raia filial');
   });
 
   it('classifies built-in Brazilian merchants accurately across categories', () => {
