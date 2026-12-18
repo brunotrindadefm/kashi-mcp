@@ -44,12 +44,24 @@ function isLocalhostHost(host: string): boolean {
   );
 }
 
+function isLocalhostUrl(urlStr: string): boolean {
+  try {
+    return isLocalhostHost(new URL(urlStr).host);
+  } catch {
+    return false;
+  }
+}
+
 export function resolveRequestPublicBaseUrl(
   req: IncomingMessage,
   config: KashiMcpConfig
 ): string {
-  if (process.env.KASHI_MCP_PUBLIC_URL?.trim()) {
-    return config.publicBaseUrl;
+  const configured = config.publicBaseUrl.trim().replace(/\/+$/, '');
+  if (
+    configured &&
+    (!isLocalhostUrl(configured) || process.env.KASHI_MCP_PUBLIC_URL?.trim())
+  ) {
+    return configured;
   }
 
   const host =
@@ -57,12 +69,12 @@ export function resolveRequestPublicBaseUrl(
     firstHeaderValue(req.headers.host);
 
   if (host && !isLocalhostHost(host)) {
-    const proto =
-      firstHeaderValue(req.headers['x-forwarded-proto']) ?? 'https';
+    const rawProto = firstHeaderValue(req.headers['x-forwarded-proto'])?.toLowerCase();
+    const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
     return `${proto}://${host}`.replace(/\/+$/, '');
   }
 
-  return config.publicBaseUrl;
+  return configured;
 }
 
 export function applyCorsHeaders(

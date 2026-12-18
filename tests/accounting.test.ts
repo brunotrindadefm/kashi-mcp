@@ -10,6 +10,7 @@ import {
   getCurrentMonthRange,
   getElapsedDaysInRange,
   getMonthRange,
+  getPreviousComparisonRange,
   getPreviousPeriodRange,
   getTodayInSaoPaulo,
   isValidIsoDate,
@@ -84,6 +85,39 @@ describe('domain/date', () => {
     expect(getElapsedDaysInRange('2026-03-01', '2026-03-31', todayNoonUtc)).toBe(10);
     expect(getElapsedDaysInRange('2026-02-01', '2026-02-28', todayNoonUtc)).toBe(28);
     expect(getElapsedDaysInRange('2026-04-01', '2026-04-30', todayNoonUtc)).toBe(1);
+
+    // MTD comparison aligns elapsed days and clamps to previous month's end date
+    expect(
+      getPreviousComparisonRange('2026-03-01', '2026-03-31', todayNoonUtc)
+    ).toEqual({
+      comparisonWindow: 'mtd',
+      startDate: '2026-02-01',
+      endDate: '2026-02-10',
+      fullStartDate: '2026-02-01',
+      fullEndDate: '2026-02-28',
+    });
+    expect(
+      getPreviousComparisonRange(
+        '2026-03-01',
+        '2026-03-31',
+        new Date('2026-03-30T15:00:00.000Z')
+      )
+    ).toEqual({
+      comparisonWindow: 'mtd',
+      startDate: '2026-02-01',
+      endDate: '2026-02-28',
+      fullStartDate: '2026-02-01',
+      fullEndDate: '2026-02-28',
+    });
+    expect(
+      getPreviousComparisonRange('2026-02-01', '2026-02-28', todayNoonUtc)
+    ).toEqual({
+      comparisonWindow: 'full_period',
+      startDate: '2026-01-01',
+      endDate: '2026-01-31',
+      fullStartDate: '2026-01-01',
+      fullEndDate: '2026-01-31',
+    });
   });
 });
 
@@ -183,9 +217,11 @@ describe('domain/accounting', () => {
     expect(summary.totals.dailyAverage).toBe(158);
 
     expect(summary.pace).toEqual({
+      comparisonWindow: 'mtd',
       previousStartDate: '2026-02-01',
-      previousEndDate: '2026-02-28',
+      previousEndDate: '2026-02-10',
       previousTotalSpent: 1000,
+      previousFullPeriodTotalSpent: 1000,
       deltaAmount: 580,
       deltaPct: 58,
     });
@@ -241,6 +277,57 @@ describe('domain/accounting', () => {
     expect(summary.totals.totalSpent).toBe(0);
     expect(summary.totals.totalIncome).toBe(0);
     expect(summary.pace.deltaPct).toBeNull();
+    expect(summary.pace.comparisonWindow).toBe('mtd');
+    expect(summary.pace.previousFullPeriodTotalSpent).toBe(0);
+  });
+
+  it('aligns mid-month pace to previous MTD while preserving full_period for completed months', () => {
+    const currentTxs: Transaction[] = [
+      makeTx({ id: 'cur-1', amount: 400, date: '2026-03-05' }),
+      makeTx({ id: 'cur-2', amount: 200, date: '2026-03-10' }),
+    ];
+    const prevTxs: Transaction[] = [
+      makeTx({ id: 'prev-early', amount: 500, date: '2026-02-06' }),
+      makeTx({ id: 'prev-late', amount: 1500, date: '2026-02-22' }),
+    ];
+
+    const midMonthNow = new Date('2026-03-10T15:00:00.000Z');
+    const mtdSummary = computeSpendingSummary(
+      currentTxs,
+      DEFAULT_CATEGORIES,
+      { startDate: '2026-03-01', endDate: '2026-03-31' },
+      prevTxs,
+      midMonthNow
+    );
+
+    expect(mtdSummary.pace).toEqual({
+      comparisonWindow: 'mtd',
+      previousStartDate: '2026-02-01',
+      previousEndDate: '2026-02-10',
+      previousTotalSpent: 500,
+      previousFullPeriodTotalSpent: 2000,
+      deltaAmount: 100,
+      deltaPct: 20,
+    });
+
+    const pastMonthNow = new Date('2026-04-05T15:00:00.000Z');
+    const fullSummary = computeSpendingSummary(
+      currentTxs,
+      DEFAULT_CATEGORIES,
+      { startDate: '2026-03-01', endDate: '2026-03-31' },
+      prevTxs,
+      pastMonthNow
+    );
+
+    expect(fullSummary.pace).toEqual({
+      comparisonWindow: 'full_period',
+      previousStartDate: '2026-02-01',
+      previousEndDate: '2026-02-28',
+      previousTotalSpent: 2000,
+      previousFullPeriodTotalSpent: 2000,
+      deltaAmount: -1400,
+      deltaPct: -70,
+    });
   });
 
   it('detects recurring expenses from explicit flags and multi-month consistent amounts', () => {

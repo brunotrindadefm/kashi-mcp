@@ -140,9 +140,11 @@ export interface SpendingSummary {
     dailyAverage: number;
   };
   pace: {
+    comparisonWindow: 'mtd' | 'full_period';
     previousStartDate: string;
     previousEndDate: string;
     previousTotalSpent: number;
+    previousFullPeriodTotalSpent: number;
     deltaAmount: number;
     deltaPct: number | null;
   };
@@ -199,6 +201,7 @@ export interface UpdateTransactionPatch {
   note?: string;
   isRecurring?: boolean;
   isIgnored?: boolean;
+  reconciled?: boolean;
   confirmCategory?: boolean;
 }
 

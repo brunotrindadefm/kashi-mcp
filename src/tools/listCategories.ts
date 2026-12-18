@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { KashiRepository } from '../data/repository.js';
 import { normalizeText } from '../domain/classifier.js';
 import type { Category } from '../domain/types.js';
+import { withToolErrorBoundary } from './errors.js';
 
 export function findCategoryByIdOrName(
   input: string,
@@ -48,27 +49,28 @@ export function registerListCategoriesTool(
         openWorldHint: false,
       },
     },
-    async (args) => {
-      const allCategories = await repo.listCategories();
-      const categories = args.type
-        ? allCategories.filter((cat) => cat.type === args.type)
-        : allCategories;
+    async (args) =>
+      withToolErrorBoundary('list_categories', async () => {
+        const allCategories = await repo.listCategories();
+        const categories = args.type
+          ? allCategories.filter((cat) => cat.type === args.type)
+          : allCategories;
 
-      const summary = `${categories.length} categoria(s) encontrada(s)${
-        args.type ? ` (tipo: ${args.type})` : ''
-      }.`;
+        const summary = `${categories.length} categoria(s) encontrada(s)${
+          args.type ? ` (tipo: ${args.type})` : ''
+        }.`;
 
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `${summary}\n\n${JSON.stringify({
-              total: categories.length,
-              categories,
-            })}`,
-          },
-        ],
-      };
-    }
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `${summary}\n\n${JSON.stringify({
+                total: categories.length,
+                categories,
+              })}`,
+            },
+          ],
+        };
+      })
   );
 }

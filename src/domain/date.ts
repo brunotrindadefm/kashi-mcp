@@ -178,3 +178,49 @@ export function getElapsedDaysInRange(
   }
   return diffDaysInclusive(startDate, today);
 }
+
+/**
+ * Resolves the previous-period comparison window for spending pace:
+ * - When `today` (in America/Sao_Paulo) falls inside an in-progress range
+ *   (`today >= startDate && today < endDate`), aligns the comparison end date
+ *   to the same number of elapsed days in the previous period (`mtd`), clamped
+ *   to the previous period's end date so shorter previous months (e.g. Feb)
+ *   never overflow.
+ * - Otherwise compares against the full previous period (`full_period`).
+ */
+export function getPreviousComparisonRange(
+  startDate: string,
+  endDate: string,
+  now?: Date
+): {
+  comparisonWindow: 'mtd' | 'full_period';
+  startDate: string;
+  endDate: string;
+  fullStartDate: string;
+  fullEndDate: string;
+} {
+  const prevFull = getPreviousPeriodRange(startDate, endDate);
+  const today = getTodayInSaoPaulo(now);
+  const elapsedDays = getElapsedDaysInRange(startDate, endDate, now);
+
+  if (today >= startDate && today < endDate) {
+    const candidateEnd = addDays(prevFull.startDate, elapsedDays - 1);
+    const comparisonEndDate =
+      candidateEnd <= prevFull.endDate ? candidateEnd : prevFull.endDate;
+    return {
+      comparisonWindow: 'mtd',
+      startDate: prevFull.startDate,
+      endDate: comparisonEndDate,
+      fullStartDate: prevFull.startDate,
+      fullEndDate: prevFull.endDate,
+    };
+  }
+
+  return {
+    comparisonWindow: 'full_period',
+    startDate: prevFull.startDate,
+    endDate: prevFull.endDate,
+    fullStartDate: prevFull.startDate,
+    fullEndDate: prevFull.endDate,
+  };
+}
